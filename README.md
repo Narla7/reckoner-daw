@@ -64,6 +64,11 @@ backend, falls back to ALSA).
     clicks and pops) added to the track. Drag the record display / `Crackle` pill up
     for more pops and weight, down for less; bottom `Hiss` and `Tone` fields also drag
     vertically. Useful on imported audio tracks or any instrument; bypassed by default.
+  - **Auto-enable + reset:** dragging any control on a bypassed card switches that
+    effect on immediately, so a drag always changes the sound and lights up the
+    visual. Every card has a `reset` button that restores its default Drive/Tone/…
+    values and turns the effect on. The waveform/ripple visuals follow every control
+    (distortion: drive/tone/mix/volume; reverb: amount/decay/damping).
   - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.

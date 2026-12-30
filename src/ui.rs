@@ -1150,6 +1150,26 @@ impl DawApp {
             return;
         }
         let Some(d) = self.vdrag else { return };
+        // Touching an effect control switches that effect on, so a drag always
+        // changes what you hear (even if the card was bypassed beforehand).
+        match d.target {
+            SliderTarget::Dist(id, _) => {
+                if let Some(t) = self.project.track_mut(id) {
+                    t.distortion.bypass = false;
+                }
+            }
+            SliderTarget::Rev(id, _) => {
+                if let Some(t) = self.project.track_mut(id) {
+                    t.reverb.bypass = false;
+                }
+            }
+            SliderTarget::Vinyl(id, _) => {
+                if let Some(t) = self.project.track_mut(id) {
+                    t.vinyl.bypass = false;
+                }
+            }
+            _ => {}
+        }
         let delta = (d.start_y - ev.position.y.as_f32()) / 140.0;
         self.set_slider(d.target, (d.start_value + delta).clamp(0.0, 1.0));
     }
@@ -1183,6 +1203,45 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
+    }
+
+    fn reset_distortion(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.distortion = crate::model::DistortionSettings {
+                bypass: false,
+                ..Default::default()
+            };
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("bl driver reset to defaults · on");
+    }
+
+    fn reset_reverb(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.reverb = crate::model::ReverbSettings {
+                bypass: false,
+                ..Default::default()
+            };
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("spring reverb reset to defaults · on");
+    }
+
+    fn reset_vinyl(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.vinyl = crate::model::VinylSettings {
+                bypass: false,
+                ..Default::default()
+            };
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("vinyl crackle reset to defaults · on");
     }
 
     // ------------------------------------------------------ timeline geometry
@@ -1677,7 +1736,15 @@ fn paint_circle(window: &mut Window, cx: f32, cy: f32, radius: f32, alpha: f32) 
 }
 
 /// Distortion display: jagged sine whose amplitude/ripple tracks drive and tone.
-fn paint_distortion_visual(window: &mut Window, bounds: Bounds<Pixels>, drive: f32, tone: f32, on: bool) {
+fn paint_distortion_visual(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    drive: f32,
+    tone: f32,
+    mix: f32,
+    level: f32,
+    on: bool,
+) {
     let ox = bounds.origin.x.as_f32();
     let oy = bounds.origin.y.as_f32();
     let w = bounds.size.width.as_f32();
@@ -1685,16 +1752,18 @@ fn paint_distortion_visual(window: &mut Window, bounds: Bounds<Pixels>, drive: f
     let center = oy + h * 0.5;
     paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
     paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
-    let amp = 12.0 + 12.0 * drive;
-    let jag_amp = 3.0 + 6.0 * tone;
-    let mut b = PathBuilder::stroke(px(1.25));
+    // All four controls visibly shape the wave: Drive grows/roughens it, Tone
+    // and Mix deepen the jagged harmonics, Volume scales it vertically.
+    let amp = (10.0 + 14.0 * drive) * (0.50 + 0.60 * level);
+    let jag_amp = 2.0 + 4.0 * tone + 5.0 * mix;
+    let mut b = PathBuilder::stroke(px(1.35));
     let steps = 180;
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
         let x = ox + 4.0 + (w - 8.0) * t;
         let phase = t * std::f32::consts::TAU * 2.1;
         let base = phase.sin();
-        let jag = ((phase * 10.5) + 0.4).sin() * (0.18 + 0.65 * drive);
+        let jag = ((phase * 10.5) + 0.4).sin() * (0.22 + 0.78 * drive);
         let y = center - base * amp + jag * jag_amp;
         if i == 0 {
             b.move_to(point(px(x), px(y)));
@@ -1703,13 +1772,20 @@ fn paint_distortion_visual(window: &mut Window, bounds: Bounds<Pixels>, drive: f
         }
     }
     if let Ok(path) = b.build() {
-        let color = if on { rgb(FG).alpha(0.86) } else { rgb(MUTED).alpha(0.28) };
+        let color = if on { rgb(FG).alpha(0.92) } else { rgb(MUTED).alpha(0.24) };
         window.paint_path(path, color);
     }
 }
 
-/// Reverb display: soft spring-like concentric ripples around the Amount pill.
-fn paint_reverb_visual(window: &mut Window, bounds: Bounds<Pixels>, mix: f32, decay: f32, on: bool) {
+/// Reverb display: concentric ripples that brighten/spread with Amount and Decay.
+fn paint_reverb_visual(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    mix: f32,
+    decay: f32,
+    damping: f32,
+    on: bool,
+) {
     let ox = bounds.origin.x.as_f32();
     let oy = bounds.origin.y.as_f32();
     let w = bounds.size.width.as_f32();
@@ -1718,15 +1794,18 @@ fn paint_reverb_visual(window: &mut Window, bounds: Bounds<Pixels>, mix: f32, de
     let cy = oy + h * 0.5;
     paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
     paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
-    let lit = if on { 1.0 } else { 0.25 };
-    let breath = 0.65 + 0.35 * decay;
-    let max_r = (h * 0.5 - 4.0).min(42.0);
+    let lit = if on { 1.0 } else { 0.22 };
+    let strength = 0.06 + 0.50 * mix;
+    let breath = 0.55 + 0.45 * decay;
+    let spread = 0.72 + 0.28 * (0.55 * mix + 0.45 * decay);
+    let damping_k = 1.20 - 0.25 * damping;
+    let max_r = (h * 0.5 - 4.0).min(36.0);
     for k in 0..5 {
-        let radius = 10.0 + k as f32 * (max_r - 10.0) / 4.0;
-        let alpha = lit * breath * (0.07 + 0.07 * k as f32 + 0.22 * mix * (1.0 - k as f32 * 0.16));
+        let radius = (8.0 + k as f32 * (max_r - 8.0) / 4.0) * spread;
+        let alpha = lit * strength * breath * damping_k * (1.05 - 0.09 * k as f32);
         paint_circle(window, cx, cy, radius, alpha);
     }
-    paint_circle(window, cx, cy, 4.0, lit * (0.10 + 0.20 * mix));
+    paint_circle(window, cx, cy, 4.0, (lit * (0.08 + 0.35 * mix)).min(0.9));
 }
 
 /// Vinyl display: groove rings with dust specks whose density follows crackle.
@@ -2522,13 +2601,21 @@ impl Render for DawApp {
                         .child("bl driver"),
                 )
                 .child(div().flex_1())
+                .child(button(
+                    ("rst_d", tid as usize),
+                    "reset",
+                    false,
+                    true,
+                    cx,
+                    move |app, _cx| app.reset_distortion(tid),
+                ))
                 .child(
                     div()
                         .text_size(px(8.5))
                         .text_color(rgb(MUTED))
                         .child(if d_on { "on" } else { "bypass" }),
                 );
-            let (d_drive, d_tone) = (d.drive, d.tone);
+            let (d_drive, d_tone, d_mix, d_level) = (d.drive, d.tone, d.mix, d.level);
             let dist_area = div()
                 .id(("fx_area_d", tid as usize))
                 .relative()
@@ -2565,7 +2652,9 @@ impl Render for DawApp {
                         canvas(
                             |_, _, _| {},
                             move |bounds: Bounds<Pixels>, _, window, _| {
-                                paint_distortion_visual(window, bounds, d_drive, d_tone, d_on);
+                                paint_distortion_visual(
+                                    window, bounds, d_drive, d_tone, d_mix, d_level, d_on,
+                                );
                             },
                         )
                         .size_full(),
@@ -2655,13 +2744,21 @@ impl Render for DawApp {
                         .child("spring reverb"),
                 )
                 .child(div().flex_1())
+                .child(button(
+                    ("rst_r", tid as usize),
+                    "reset",
+                    false,
+                    true,
+                    cx,
+                    move |app, _cx| app.reset_reverb(tid),
+                ))
                 .child(
                     div()
                         .text_size(px(8.5))
                         .text_color(rgb(MUTED))
                         .child(if r_on { "on" } else { "bypass" }),
                 );
-            let (rv_mix, rv_decay) = (rv.mix, rv.decay);
+            let (rv_mix, rv_decay, rv_damping) = (rv.mix, rv.decay, rv.damping);
             let rev_area = div()
                 .id(("fx_area_r", tid as usize))
                 .relative()
@@ -2698,7 +2795,9 @@ impl Render for DawApp {
                         canvas(
                             |_, _, _| {},
                             move |bounds: Bounds<Pixels>, _, window, _| {
-                                paint_reverb_visual(window, bounds, rv_mix, rv_decay, r_on);
+                                paint_reverb_visual(
+                                    window, bounds, rv_mix, rv_decay, rv_damping, r_on,
+                                );
                             },
                         )
                         .size_full(),
@@ -2778,6 +2877,14 @@ impl Render for DawApp {
                         .child("vinyl crackle"),
                 )
                 .child(div().flex_1())
+                .child(button(
+                    ("rst_v", tid as usize),
+                    "reset",
+                    false,
+                    true,
+                    cx,
+                    move |app, _cx| app.reset_vinyl(tid),
+                ))
                 .child(
                     div()
                         .text_size(px(8.5))
