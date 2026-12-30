@@ -10,8 +10,8 @@ use crate::model::{
 use crate::storage;
 use gpui::{
     BorderStyle, Bounds, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, SharedString, Window, canvas, div, point, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,8 @@ const FG: u32 = 0xebdbb2;
 const MUTED: u32 = 0xa89984;
 const ACCENT: u32 = 0x78824b;
 const RED: u32 = 0xf7768e;
+const PLUGIN_BG: u32 = 0x161819;
+const PLUGIN_DIM: u32 = 0x3a3d3f;
 
 const RULER_H: f32 = 26.0;
 const TRACK_H: f32 = 72.0;
@@ -79,6 +81,13 @@ struct DragState {
     undo_pushed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VDrag {
+    target: SliderTarget,
+    start_y: f32,
+    start_value: f32,
+}
+
 #[derive(Clone)]
 struct TimelineSnap {
     project: Project,
@@ -108,6 +117,8 @@ pub struct DawApp {
     redo: Vec<Project>,
     clipboard: Option<Clip>,
     drag: Option<DragState>,
+    playhead_drag: bool,
+    vdrag: Option<VDrag>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
     tl_size: Rc<Cell<(f32, f32)>>,
     monitor: bool,
@@ -140,6 +151,8 @@ impl DawApp {
             redo: Vec::new(),
             clipboard: None,
             drag: None,
+            playhead_drag: false,
+            vdrag: None,
             tl_origin: Rc::new(Cell::new(Point::default())),
             tl_size: Rc::new(Cell::new((0.0, 0.0))),
             monitor: false,
@@ -991,6 +1004,52 @@ impl DawApp {
         self.save();
     }
 
+    fn slider_value(&self, target: SliderTarget) -> f32 {
+        let get_track = |id: TrackId| self.project.track(id);
+        match target {
+            SliderTarget::Master => self.project.master_gain,
+            SliderTarget::Gain(id) => get_track(id).map(|t| t.gain).unwrap_or(0.0),
+            SliderTarget::Inst(id, i) => get_track(id).map(|t| t.params[i]).unwrap_or(0.0),
+            SliderTarget::Dist(id, f) => get_track(id)
+                .map(|t| match f {
+                    0 => t.distortion.drive,
+                    1 => t.distortion.tone,
+                    2 => t.distortion.mix,
+                    _ => t.distortion.level,
+                })
+                .unwrap_or(0.0),
+            SliderTarget::Rev(id, f) => get_track(id)
+                .map(|t| match f {
+                    0 => t.reverb.decay,
+                    1 => t.reverb.damping,
+                    _ => t.reverb.mix,
+                })
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// Vertical drag gesture: up increases the parameter, down decreases it.
+    fn begin_vdrag(&mut self, target: SliderTarget, start_y: f32) {
+        self.vdrag = Some(VDrag {
+            target,
+            start_y,
+            start_value: self.slider_value(target),
+        });
+    }
+
+    fn drag_vertical(&mut self, ev: &MouseMoveEvent) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(d) = self.vdrag else { return };
+        let delta = (d.start_y - ev.position.y.as_f32()) / 140.0;
+        self.set_slider(d.target, (d.start_value + delta).clamp(0.0, 1.0));
+    }
+
+    fn end_vdrag(&mut self) {
+        self.vdrag = None;
+    }
+
     fn toggle_distortion(&mut self, id: TrackId) {
         let active = self.project.active == Some(id);
         if let Some(t) = self.project.track_mut(id) {
@@ -1029,6 +1088,32 @@ impl DawApp {
         }
     }
 
+    fn near_playhead(&self, lx: f32) -> bool {
+        let x = self.frame_to_x(self.playhead);
+        let max_x = self.tl_size.get().0;
+        (lx - x).abs() <= 6.0 && x >= -2.0 && x <= max_x + 2.0
+    }
+
+    fn playhead_down(&mut self, ev: &MouseDownEvent) {
+        if self.is_running() {
+            return;
+        }
+        let origin = self.tl_origin.get();
+        let lx = (ev.position.x - origin.x).as_f32();
+        self.drag = None;
+        self.playhead_drag = true;
+        self.seek(self.x_to_frame(lx.max(0.0)));
+    }
+
+    fn playhead_move(&mut self, ev: &MouseMoveEvent) {
+        if !self.playhead_drag || ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let origin = self.tl_origin.get();
+        let lx = (ev.position.x - origin.x).as_f32();
+        self.playhead = self.x_to_frame(lx.max(0.0));
+    }
+
     fn timeline_mouse_down(&mut self, ev: &MouseDownEvent) {
         if self.is_running() {
             return;
@@ -1039,17 +1124,18 @@ impl DawApp {
         if lx < 0.0 || ly < 0.0 {
             return;
         }
-        if ly < RULER_H {
-            self.seek(self.x_to_frame(lx));
+        // The white playhead line is a horizontal drag handle; ruler clicks
+        // also start a drag so the playhead can be scrubbed in one gesture.
+        if self.near_playhead(lx) || ly < RULER_H {
+            self.playhead_down(ev);
             return;
         }
-        let Some(lane) = self.lane_at(ly) else {
-            self.selected = None;
-            return;
-        };
-        let track_id = self.project.tracks[lane].id;
+        let lane = self.lane_at(ly);
         let frame = self.x_to_frame(lx);
-        let hit = self.project.clip_at(track_id, frame).cloned();
+        let hit = lane.and_then(|l| {
+            let tid = self.project.tracks[l].id;
+            self.project.clip_at(tid, frame).cloned()
+        });
         match hit {
             Some(clip) => {
                 let (x0, x1) = (self.frame_to_x(clip.start), self.frame_to_x(clip.end()));
@@ -1072,18 +1158,29 @@ impl DawApp {
                 });
             }
             None => {
+                // Empty timeline: move the playhead there, clear clip selection,
+                // and (when over a track lane) make that track active.
                 self.selected = None;
                 self.drag = None;
-                self.select_track(track_id);
+                self.playhead_drag = false;
+                if let Some(l) = lane {
+                    let tid = self.project.tracks[l].id;
+                    self.select_track(tid);
+                }
+                self.seek(frame);
             }
         }
     }
 
     fn timeline_mouse_move(&mut self, ev: &MouseMoveEvent) {
-        let Some(drag) = self.drag.clone() else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
+        if self.playhead_drag {
+            self.playhead_move(ev);
+            return;
+        }
+        let Some(drag) = self.drag.clone() else { return };
         let origin = self.tl_origin.get();
         let lx = (ev.position.x - origin.x).as_f32();
         let ly = (ev.position.y - origin.y).as_f32();
@@ -1147,6 +1244,7 @@ impl DawApp {
     }
 
     fn timeline_drag_end(&mut self) {
+        self.playhead_drag = false;
         let Some(drag) = self.drag.take() else { return };
         if drag.undo_pushed {
             if let Some(c) = self.project.clip(drag.clip) {
@@ -1389,6 +1487,218 @@ fn section_title(text: &'static str) -> impl IntoElement {
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(ACCENT))
         .child(text)
+}
+
+fn pill_badge(text: &'static str) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .h(px(28.0))
+        .px(px(14.0))
+        .rounded(px(14.0))
+        .bg(rgb(0x24272a))
+        .border_1()
+        .border_color(rgb(0x514c46))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(FG))
+                .child(text),
+        )
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window, _| {
+                    paint_chevrons(window, bounds);
+                },
+            )
+            .w(px(10.0))
+            .h(px(14.0)),
+        )
+}
+
+fn paint_chevrons(window: &mut Window, bounds: Bounds<Pixels>) {
+    let x = bounds.origin.x.as_f32();
+    let y = bounds.origin.y.as_f32();
+    let mut up = PathBuilder::stroke(px(1.25));
+    up.move_to(point(px(x + 0.5), px(y + 4.0)));
+    up.line_to(point(px(x + 5.5), px(y)));
+    up.line_to(point(px(x + 10.5), px(y + 4.0)));
+    if let Ok(path) = up.build() {
+        window.paint_path(path, rgb(MUTED));
+    }
+    let mut down = PathBuilder::stroke(px(1.25));
+    down.move_to(point(px(x + 0.5), px(y + 10.0)));
+    down.line_to(point(px(x + 5.5), px(y + 14.0)));
+    down.line_to(point(px(x + 10.5), px(y + 10.0)));
+    if let Ok(path) = down.build() {
+        window.paint_path(path, rgb(MUTED));
+    }
+}
+
+fn paint_circle(window: &mut Window, cx: f32, cy: f32, radius: f32, alpha: f32) {
+    if radius <= 0.5 || alpha <= 0.001 {
+        return;
+    }
+    let mut b = PathBuilder::stroke(px(1.0));
+    let steps = 56;
+    for i in 0..steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let p = point(px(cx + radius * a.cos()), px(cy + radius * a.sin()));
+        if i == 0 {
+            b.move_to(p);
+        } else {
+            b.line_to(p);
+        }
+    }
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, rgb(MUTED).alpha(alpha));
+    }
+}
+
+/// Distortion display: jagged sine whose amplitude/ripple tracks drive and tone.
+fn paint_distortion_visual(window: &mut Window, bounds: Bounds<Pixels>, drive: f32, tone: f32, on: bool) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let center = oy + h * 0.5;
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
+    paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    let amp = 14.0 + 14.0 * drive;
+    let jag_amp = 4.0 + 7.0 * tone;
+    let mut b = PathBuilder::stroke(px(1.25));
+    let steps = 180;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = ox + 4.0 + (w - 8.0) * t;
+        let phase = t * std::f32::consts::TAU * 2.1;
+        let base = phase.sin();
+        let jag = ((phase * 10.5) + 0.4).sin() * (0.18 + 0.65 * drive);
+        let y = center - base * amp + jag * jag_amp;
+        if i == 0 {
+            b.move_to(point(px(x), px(y)));
+        } else {
+            b.line_to(point(px(x), px(y)));
+        }
+    }
+    if let Ok(path) = b.build() {
+        let color = if on { rgb(FG).alpha(0.86) } else { rgb(MUTED).alpha(0.28) };
+        window.paint_path(path, color);
+    }
+}
+
+/// Reverb display: soft spring-like concentric ripples around the Amount pill.
+fn paint_reverb_visual(window: &mut Window, bounds: Bounds<Pixels>, mix: f32, decay: f32, on: bool) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
+    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    let lit = if on { 1.0 } else { 0.25 };
+    let breath = 0.65 + 0.35 * decay;
+    let max_r = (h * 0.5 - 4.0).min(42.0);
+    for k in 0..5 {
+        let radius = 10.0 + k as f32 * (max_r - 10.0) / 4.0;
+        let alpha = lit * breath * (0.07 + 0.07 * k as f32 + 0.22 * mix * (1.0 - k as f32 * 0.16));
+        paint_circle(window, cx, cy, radius, alpha);
+    }
+    paint_circle(window, cx, cy, 4.0, lit * (0.10 + 0.20 * mix));
+}
+
+fn drag_field(
+    id_key: usize,
+    label: &'static str,
+    value: String,
+    target: SliderTarget,
+    cx: &mut Context<DawApp>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(("vf", id_key))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .border_l_1()
+        .border_color(rgb(PLUGIN_DIM))
+        .pl(px(8.0))
+        .cursor_row_resize()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                this.begin_vdrag(target, ev.position.y.as_f32());
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+            this.drag_vertical(ev);
+            cx.notify();
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                this.end_vdrag();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                this.end_vdrag();
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .text_size(px(8.5))
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(rgb(FG))
+                .child(value),
+        )
+}
+
+fn fx_toggle<F: Fn(&mut DawApp, &mut Context<DawApp>) + 'static>(
+    id_key: usize,
+    on: bool,
+    cx: &mut Context<DawApp>,
+    action: F,
+) -> impl IntoElement + use<F> {
+    let knob_margin = if on { 13.0 } else { 2.0 };
+    div()
+        .id(("fxt", id_key))
+        .flex()
+        .items_center()
+        .w(px(30.0))
+        .h(px(16.0))
+        .rounded(px(8.0))
+        .bg(rgb(if on { ACCENT } else { HOVER }))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+            action(this, cx);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .ml(px(knob_margin))
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(rgb(if on { FG } else { MUTED })),
+        )
 }
 
 // ----------------------------------------------------------------- rendering
@@ -1852,6 +2162,42 @@ impl Render for DawApp {
                     .child(suffix),
             );
         }
+        let ph_x = ((playhead as f64 / SR as f64) - view_start) as f32 * zoom;
+        let ph_visible = !running && ph_x >= -2.0 && ph_x <= tl_w + 2.0;
+        let ph_handle = div()
+            .id("playhead_grab")
+            .occlude()
+            .absolute()
+            .left(px(ph_x - 6.0))
+            .top(px(0.0))
+            .w(px(12.0))
+            .h(px(tl_h))
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    this.playhead_down(ev);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                this.playhead_move(ev);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.timeline_drag_end();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.timeline_drag_end();
+                    cx.notify();
+                }),
+            );
         let timeline = div()
             .id("timeline")
             .relative()
@@ -1863,6 +2209,7 @@ impl Render for DawApp {
             .cursor_crosshair()
             .child(canvas_el)
             .children(labels)
+            .when(ph_visible, |d| d.child(ph_handle))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
@@ -1871,7 +2218,7 @@ impl Render for DawApp {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
-                if this.drag.is_some() {
+                if this.drag.is_some() || this.playhead_drag {
                     this.timeline_mouse_move(ev);
                     cx.notify();
                 }
@@ -1911,7 +2258,7 @@ impl Render for DawApp {
                             ST_PLAYING => "playing",
                             ST_PAUSED => "paused",
                             ST_RECORDING => "recording",
-                            _ => "edit · click ruler to seek",
+                            _ => "click timeline to move playhead",
                         }),
                 ),
         );
@@ -1919,13 +2266,28 @@ impl Render for DawApp {
             let tid = t.id;
             insp_children.push(
                 div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(FG))
-                    .child(t.name.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(FG))
+                            .child(t.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(MUTED))
+                            .child(match &t.kind {
+                                TrackKind::Audio => "audio · mic".to_string(),
+                                TrackKind::Instrument(k) => format!("instrument · {}", k.label()),
+                            }),
+                    ),
             );
             if let TrackKind::Instrument(kind) = t.kind {
-                insp_children.push(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(format!("instrument · {}", kind.label())));
                 let mut inst_btns: Vec<gpui::AnyElement> = Vec::new();
                 for (i, k) in InstrumentKind::ALL.iter().enumerate() {
                     let k = *k;
@@ -1935,12 +2297,12 @@ impl Render for DawApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(20.0))
-                        .px(px(6.0))
+                        .h(px(19.0))
+                        .px(px(4.0))
                         .border_1()
                         .border_color(rgb(if sel { ACCENT } else { BORDER }))
                         .bg(rgb(if sel { HOVER } else { ROW }))
-                        .text_size(px(9.0))
+                        .text_size(px(8.5))
                         .text_color(rgb(if sel { FG } else { MUTED }))
                         .child(k.label());
                     if can_edit {
@@ -1951,7 +2313,7 @@ impl Render for DawApp {
                     }
                     inst_btns.push(b.into_any_element());
                 }
-                insp_children.push(div().flex().flex_row().flex_wrap().gap(px(4.0)).children(inst_btns));
+                insp_children.push(div().flex().flex_row().gap(px(2.0)).children(inst_btns));
                 let labels = kind.param_labels();
                 for (i, label) in labels.iter().enumerate() {
                     insp_children.push(
@@ -1976,7 +2338,6 @@ impl Render for DawApp {
                         }),
                 );
             }
-            insp_children.push(div().h(px(2.0)));
             insp_children.push(div().w_full().child(slider(
                 ("sldgain", tid as usize),
                 "gain",
@@ -1985,74 +2346,261 @@ impl Render for DawApp {
                 cx,
             )));
 
-            // distortion
-            let on = !t.distortion.bypass;
+            // distortion — "bl driver" plugin card
+            let d = t.distortion.clone();
+            let d_on = !d.bypass;
+            let dist_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(fx_toggle((tid as usize) * 2, d_on, cx, move |app, _cx| {
+                    app.toggle_distortion(tid)
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if d_on { FG } else { MUTED }))
+                        .child("bl driver"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(MUTED))
+                        .child(if d_on { "on" } else { "bypass" }),
+                );
+            let (d_drive, d_tone) = (d.drive, d.tone);
+            let dist_area = div()
+                .id(("fx_area_d", tid as usize))
+                .relative()
+                .w_full()
+                .h(px(84.0))
+                .cursor_row_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.begin_vdrag(SliderTarget::Dist(tid, 0), ev.position.y.as_f32());
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    this.drag_vertical(ev);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().absolute().size_full().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                paint_distortion_visual(window, bounds, d_drive, d_tone, d_on);
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(35.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(if d_on { FG } else { MUTED }))
+                        .child(format!("{:.1}", d.drive * 10.0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill_badge("Drive")),
+                );
+            let dist_fields = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .w_full()
+                .child(drag_field(
+                    (tid as usize) * 8,
+                    "Tone",
+                    format!(
+                        "{:.0} Hz",
+                        250.0 * (16_000.0f32 / 250.0).powf(d.tone)
+                    ),
+                    SliderTarget::Dist(tid, 1),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 8 + 1,
+                    "Volume",
+                    format!("{:.1}", d.level * 10.0),
+                    SliderTarget::Dist(tid, 3),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 8 + 2,
+                    "Mix",
+                    format!("{:.0} %", d.mix * 100.0),
+                    SliderTarget::Dist(tid, 2),
+                    cx,
+                ));
             insp_children.push(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_title("distortion"))
-                    .child(button(
-                        ("b", 30),
-                        if on { "on" } else { "bypass" },
-                        on,
-                        true,
-                        cx,
-                        move |app, _cx| app.toggle_distortion(tid),
-                    )),
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PLUGIN_BG))
+                    .border_1()
+                    .border_color(rgb(if d_on { BORDER } else { PLUGIN_DIM }))
+                    .overflow_hidden()
+                    .child(dist_header)
+                    .child(dist_area)
+                    .child(dist_fields),
             );
-            let dl = ["drive", "tone", "mix", "level"];
-            let dvals = [
-                t.distortion.drive,
-                t.distortion.tone,
-                t.distortion.mix,
-                t.distortion.level,
-            ];
-            for i in 0..4 {
-                insp_children.push(
-                    div().w_full().child(slider(
-                        ("sdldist", (tid as usize) * 8 + i),
-                        dl[i],
-                        dvals[i],
-                        SliderTarget::Dist(tid, i),
-                        cx,
-                    )),
-                );
-            }
 
-            // reverb
-            let on = !t.reverb.bypass;
+            // reverb — "spring reverb" plugin card; drag Amount up/down
+            let rv = t.reverb.clone();
+            let r_on = !rv.bypass;
+            let rev_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(fx_toggle((tid as usize) * 2 + 1, r_on, cx, move |app, _cx| {
+                    app.toggle_reverb(tid)
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if r_on { FG } else { MUTED }))
+                        .child("spring reverb"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(MUTED))
+                        .child(if r_on { "on" } else { "bypass" }),
+                );
+            let (rv_mix, rv_decay) = (rv.mix, rv.decay);
+            let rev_area = div()
+                .id(("fx_area_r", tid as usize))
+                .relative()
+                .w_full()
+                .h(px(92.0))
+                .cursor_row_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.begin_vdrag(SliderTarget::Rev(tid, 2), ev.position.y.as_f32());
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    this.drag_vertical(ev);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().absolute().size_full().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                paint_reverb_visual(window, bounds, rv_mix, rv_decay, r_on);
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(39.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(if r_on { FG } else { MUTED }))
+                        .child(format!("{:.1} %", rv.mix * 100.0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill_badge("Amount")),
+                );
+            let rev_fields = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .w_full()
+                .child(drag_field(
+                    (tid as usize) * 8 + 3,
+                    "Decay",
+                    format!("{:.1} s", 0.3 + rv.decay * 4.0),
+                    SliderTarget::Rev(tid, 0),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 8 + 4,
+                    "Damping",
+                    format!("{:.0} %", rv.damping * 100.0),
+                    SliderTarget::Rev(tid, 1),
+                    cx,
+                ));
             insp_children.push(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_title("reverb"))
-                    .child(button(
-                        ("b", 31),
-                        if on { "on" } else { "bypass" },
-                        on,
-                        true,
-                        cx,
-                        move |app, _cx| app.toggle_reverb(tid),
-                    )),
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PLUGIN_BG))
+                    .border_1()
+                    .border_color(rgb(if r_on { BORDER } else { PLUGIN_DIM }))
+                    .overflow_hidden()
+                    .child(rev_header)
+                    .child(rev_area)
+                    .child(rev_fields),
             );
-            let rl = ["decay", "damping", "mix"];
-            let rvals = [t.reverb.decay, t.reverb.damping, t.reverb.mix];
-            for i in 0..3 {
-                insp_children.push(
-                    div().w_full().child(slider(
-                        ("sldrev", (tid as usize) * 8 + i),
-                        rl[i],
-                        rvals[i],
-                        SliderTarget::Rev(tid, i),
-                        cx,
-                    )),
-                );
-            }
         } else {
             insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("no track selected"));
         }

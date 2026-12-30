@@ -26,8 +26,11 @@ backend, falls back to ALSA).
   under the pasted span on the active track (splitting overlapped clips around it),
   so pasting never has to be refused for a collision. Mouse wheel (or touchpad
   horizontal scroll) scrolls the timeline left/right; zoom buttons remain in the
-  toolbar. Structural edits are disabled while playing or recording; sliders and
-  mute/gain still apply live.
+  toolbar. Clicking empty timeline space moves the playhead there; hovering the
+  white playhead line switches the cursor to left/right resize arrows, and it can
+  be dragged horizontally (the ruler also scrubs when clicked/dragged). Structural
+  edits are disabled while playing or recording; sliders and mute/gain still apply
+  live.
 - **Recording:** arm an audio track and Record captures the default input (48 kHz
   mono) from the playhead; arm an instrument track and Record captures mouse-piano
   notes. Existing tracks keep playing for overdubs. Recording overwrites the span
@@ -44,8 +47,14 @@ backend, falls back to ALSA).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain `instrument/input → distortion → reverb → gain`.
-  Both are custom DSP with bypass. Distortion: drive, tone, mix, level. Reverb: decay,
-  damping, mix. Glitch/crush lives inside the glitch voice, not a track effect.
+  Both are custom DSP with bypass, drawn as compact plugin cards in the inspector:
+  - **bl driver** (distortion): jagged sine display with a `Drive` pill; drag the
+    display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
+    and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
+  - **spring reverb**: concentric ripple display with an `Amount` pill; drag up to
+    increase reverb (mix) and down to decrease it (0–100%). Bottom fields `Decay`
+    (seconds) and `Damping` (%) also drag vertically. The pill switch bypasses it.
+  - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.
 - **Export:** offline mixdown to 16-bit stereo 48 kHz WAV in `~/Music/` (or `$HOME`),
