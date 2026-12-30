@@ -22,9 +22,12 @@ backend, falls back to ALSA).
 - **Transport:** record, play/pause, stop. Click the ruler to place the playhead.
 - **Timeline:** select clips; drag to move in time or between same-kind tracks;
   drag clip edges to shorten; split at playhead; cut / copy / paste at playhead;
-  delete; reverse (audio clips only); undo / redo. Mouse wheel scrolls horizontally;
-  zoom and scroll buttons live in the toolbar. Structural edits are disabled while
-  playing or recording; sliders and mute/gain still apply live.
+  delete; reverse (audio clips only); undo / redo. Paste overwrites whatever sits
+  under the pasted span on the active track (splitting overlapped clips around it),
+  so pasting never has to be refused for a collision. Mouse wheel (or touchpad
+  horizontal scroll) scrolls the timeline left/right; zoom buttons remain in the
+  toolbar. Structural edits are disabled while playing or recording; sliders and
+  mute/gain still apply live.
 - **Recording:** arm an audio track and Record captures the default input (48 kHz
   mono) from the playhead; arm an instrument track and Record captures mouse-piano
   notes. Existing tracks keep playing for overdubs. Recording overwrites the span

@@ -771,10 +771,6 @@ impl DawApp {
         self.zoom = (self.zoom * factor).clamp(28.0, 420.0);
     }
 
-    fn scroll_by(&mut self, delta_secs: f64) {
-        self.view_start = (self.view_start + delta_secs).max(0.0);
-    }
-
     fn selected_clip(&self) -> Option<&Clip> {
         self.selected.and_then(|id| self.project.clip(id))
     }
@@ -892,17 +888,17 @@ impl DawApp {
         }
         clip.track = track.id;
         clip.start = self.playhead;
-        if self.project.overlaps(track.id, clip.start, clip.dur, None) {
-            self.set_status("no room there — move the playhead or choose another track");
-            return;
-        }
+        let overlapped = self.project.overlaps(track.id, clip.start, clip.dur, None);
         self.snapshot();
-        clip.id = self.project.alloc_id();
-        let id = clip.id;
-        self.project.clips.push(clip);
+        let id = self.project.add_clip_overwrite(clip);
         self.selected = Some(id);
         self.save();
-        self.set_status(format!("pasted at {} on {}", fmt_time(self.playhead), track.name));
+        self.set_status(format!(
+            "pasted at {} on {}{}",
+            fmt_time(self.playhead),
+            track.name,
+            if overlapped { " · overwrote overlap" } else { "" }
+        ));
     }
 
     fn undo(&mut self) {
@@ -1587,8 +1583,6 @@ impl Render for DawApp {
             .child(div().w(px(8.0)))
             .child(button(("b", 18), "zoom -", false, true, cx, |app, _cx| app.zoom_by(0.8)))
             .child(button(("b", 19), "zoom +", false, true, cx, |app, _cx| app.zoom_by(1.25)))
-            .child(button(("b", 20), "‹ scroll", false, true, cx, |app, _cx| app.scroll_by(-2.0)))
-            .child(button(("b", 21), "scroll ›", false, true, cx, |app, _cx| app.scroll_by(2.0)))
             .child(div().w(px(8.0)))
             .child(button(
                 ("b", 22),
@@ -2245,9 +2239,9 @@ impl Render for DawApp {
             None => "no track".to_string(),
         };
         let hint_plain = if keyboard_mode == KeyboardMode::Smart {
-            "a s d f g h j k l ; ' \\ = scale notes · shift+s split · space play/pause · r record · del delete · left/right seek · up/down track · m mute · = - zoom"
+            "a s d f g h j k l ; ' \\ play · shift+s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · wheel scroll"
         } else {
-            "s split · space play/pause · r record · del delete · left/right seek · up/down track · m mute · = - zoom · home/end"
+            "s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · home/end · wheel scroll"
         };
         let hint_ctrl = "ctrl+n new instrument · ctrl+shift+n new audio track · ctrl+c / ctrl+x / ctrl+v copy / cut / paste · ctrl+z undo · ctrl+shift+z redo · ctrl+s save · ctrl+e export";
 
