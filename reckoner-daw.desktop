@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Reckoner DAW
+Comment=Multitrack recorder, synths, custom distortion and reverb
+Exec=@EXEC@
+Path=@PATH@
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=reckoner-daw

@@ -1,0 +1,2216 @@
+use crate::audio::{
+    AudioHandle, EngineCommand, LiveTrackSpec, PlaybackPlan, RecordKind, Shared, UiEvent,
+    ST_PAUSED, ST_PLAYING, ST_RECORDING, ST_STOPPED,
+};
+use crate::export;
+use crate::model::{
+    Clip, ClipKind, InstrumentKind, Note, Project, SR, Track, TrackId, TrackKind,
+};
+use crate::storage;
+use gpui::{
+    App, BorderStyle, Bounds, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
+    Window, canvas, div, point, prelude::*, px, rgb, size,
+};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+// Palette shared with quickshell/Gruvbox.qml (+ the shell's existing error red).
+const BG: u32 = 0x282828;
+const ROW: u32 = 0x1d2021;
+const HOVER: u32 = 0x3c3836;
+const BORDER: u32 = 0x504945;
+const FG: u32 = 0xebdbb2;
+const MUTED: u32 = 0xa89984;
+const ACCENT: u32 = 0x78824b;
+const RED: u32 = 0xf7768e;
+
+const RULER_H: f32 = 26.0;
+const TRACK_H: f32 = 72.0;
+const RAIL_W: f32 = 214.0;
+const INSPECT_W: f32 = 314.0;
+const HANDLE_W: f32 = 7.0;
+const MIN_CLIP_FRAMES: u64 = (SR as u64) / 20; // 50 ms
+const PEAK_BUCKET: usize = 512;
+const WHITE_W: f32 = 50.0;
+const KEY_H: f32 = 106.0;
+const FONT: &str = "JetBrains Mono";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SliderTarget {
+    Master,
+    Gain(TrackId),
+    Inst(TrackId, usize),
+    Dist(TrackId, usize),
+    Rev(TrackId, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DragMode {
+    Move,
+    TrimL,
+    TrimR,
+}
+
+#[derive(Clone)]
+struct DragState {
+    clip: u64,
+    mode: DragMode,
+    grab_frame: i64,
+    origin: Clip,
+    undo_pushed: bool,
+}
+
+#[derive(Clone)]
+struct TimelineSnap {
+    project: Project,
+    takes: HashMap<u64, Arc<Vec<f32>>>,
+    peaks: HashMap<u64, Arc<Vec<f32>>>,
+    selected: Option<u64>,
+    playhead: u64,
+    zoom: f32,
+    view_start: f64,
+    state: u8,
+}
+
+pub struct DawApp {
+    project: Project,
+    takes: HashMap<u64, Arc<Vec<f32>>>,
+    peaks: HashMap<u64, Arc<Vec<f32>>>,
+    selected: Option<u64>,
+    playhead: u64,
+    zoom: f32,
+    view_start: f64,
+    piano_octave: i32,
+    held_note: Option<u8>,
+    status: String,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    clipboard: Option<Clip>,
+    drag: Option<DragState>,
+    tl_origin: Rc<Cell<Point<Pixels>>>,
+    tl_size: Rc<Cell<(f32, f32)>>,
+    monitor: bool,
+    last_engine_state: u8,
+    audio: Option<AudioHandle>,
+    audio_error: Option<String>,
+}
+
+impl DawApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut project = storage::load_project().unwrap_or_default();
+        normalize_project(&mut project);
+        let takes = storage::load_takes(&project);
+        let mut app = Self {
+            project,
+            takes,
+            peaks: HashMap::new(),
+            selected: None,
+            playhead: 0,
+            zoom: 92.0,
+            view_start: 0.0,
+            piano_octave: 48,
+            held_note: None,
+            status: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clipboard: None,
+            drag: None,
+            tl_origin: Rc::new(Cell::new(Point::default())),
+            tl_size: Rc::new(Cell::new((0.0, 0.0))),
+            monitor: false,
+            last_engine_state: ST_STOPPED,
+            audio: None,
+            audio_error: None,
+        };
+        let take_list: Vec<(u64, Arc<Vec<f32>>)> =
+            app.takes.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (id, buf) in take_list {
+            app.peaks.insert(id, Arc::new(compute_peaks(&buf)));
+        }
+        match AudioHandle::start() {
+            Ok(audio) => {
+                let input = if audio.input_ok { "input ready" } else { "no input device" };
+                app.status = format!("audio ready · pipewire/alsa · {input}");
+                audio.send(EngineCommand::SetMasterGain(app.project.master_gain));
+                app.audio = Some(audio);
+                app.push_active();
+            }
+            Err(e) => {
+                app.audio_error = Some(e.clone());
+                app.status = format!("audio unavailable: {e}");
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let ok = this.update(cx, |app, cx| {
+                    app.poll_audio();
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        app
+    }
+
+    // ------------------------------------------------------------ audio glue
+
+    fn engine_state(&self) -> u8 {
+        self.audio
+            .as_ref()
+            .map(|a| a.shared.state.load(Ordering::Relaxed))
+            .unwrap_or(ST_STOPPED)
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.engine_state(), ST_PLAYING | ST_RECORDING)
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.is_running()
+    }
+
+    fn spec_for(&self, track: &Track, preview: bool) -> LiveTrackSpec {
+        let is_active = self.project.active == Some(track.id);
+        LiveTrackSpec {
+            track_id: track.id,
+            gain: track.gain,
+            muted: track.muted,
+            dist: track.distortion.clone(),
+            rev: track.reverb.clone(),
+            instrument: track.instrument().map(|k| (k, track.params)),
+            monitor: self.monitor
+                && preview
+                && is_active
+                && self.project.armed == Some(track.id)
+                && track.is_audio(),
+            preview,
+        }
+    }
+
+    fn push_spec(&self, id: TrackId, preview: bool) {
+        if let (Some(audio), Some(track)) = (self.audio.as_ref(), self.project.track(id)) {
+            audio.send(EngineCommand::UpdateTrack(self.spec_for(track, preview)));
+        }
+    }
+
+    fn push_active(&self) {
+        if let Some(id) = self.project.active_track_id() {
+            self.push_spec(id, true);
+        }
+    }
+
+    fn poll_audio(&mut self) {
+        let (state, pos, events, err) = {
+            let Some(audio) = self.audio.as_ref() else { return };
+            let mut events = Vec::new();
+            while let Some(ev) = audio.poll_event() {
+                events.push(ev);
+            }
+            let err = audio
+                .shared
+                .error
+                .try_lock()
+                .ok()
+                .and_then(|g| g.clone());
+            (
+                audio.shared.state.load(Ordering::Relaxed),
+                audio.shared.pos.load(Ordering::Relaxed),
+                events,
+                err,
+            )
+        };
+        if state == ST_PLAYING || state == ST_RECORDING {
+            self.playhead = pos;
+        } else if state == ST_PAUSED && self.last_engine_state != ST_PAUSED {
+            self.playhead = pos;
+        } else if state == ST_STOPPED && self.last_engine_state != ST_STOPPED {
+            self.playhead = 0;
+        }
+        self.last_engine_state = state;
+        for ev in events {
+            match ev {
+                UiEvent::Recording(rec) => self.finish_recording(rec),
+            }
+        }
+        if let Some(err) = err {
+            if !self.status.contains(&err) {
+                self.status = err;
+            }
+        }
+    }
+
+    fn finish_recording(&mut self, rec: crate::audio::Recording) {
+        if self.project.track(rec.track).is_none() {
+            return;
+        }
+        let kind_label = match rec.kind {
+            RecordKind::Audio => "audio",
+            RecordKind::Instrument => "instrument",
+        };
+        if rec.kind == RecordKind::Audio && rec.samples.is_empty() {
+            self.status = "nothing recorded — check the input device".into();
+            return;
+        }
+        if rec.kind == RecordKind::Instrument && rec.notes.is_empty() {
+            self.status = "nothing recorded — hold keys on the keyboard while recording".into();
+            return;
+        }
+        self.snapshot();
+        let new_clip = match rec.kind {
+            RecordKind::Audio => {
+                let take_id = self.project.alloc_id();
+                let _ = storage::save_take(take_id, &rec.samples);
+                let buf = Arc::new(rec.samples);
+                self.peaks.insert(take_id, Arc::new(compute_peaks(&buf)));
+                self.takes.insert(take_id, buf);
+                Clip {
+                    id: 0,
+                    track: rec.track,
+                    start: rec.start,
+                    dur: rec.dur,
+                    kind: ClipKind::Audio {
+                        take: take_id,
+                        src_start: 0,
+                        reversed: false,
+                    },
+                }
+            }
+            RecordKind::Instrument => Clip {
+                id: 0,
+                track: rec.track,
+                start: rec.start,
+                dur: rec.dur,
+                kind: ClipKind::Instrument { notes: rec.notes },
+            },
+        };
+        let dur = new_clip.dur;
+        let start = new_clip.start;
+        let id = self.project.add_clip_overwrite(new_clip);
+        self.selected = Some(id);
+        self.project.active = Some(rec.track);
+        self.push_active();
+        self.save();
+        self.status = format!(
+            "recorded {kind_label} · {} · {}",
+            fmt_time(start),
+            fmt_time(dur)
+        );
+    }
+
+    fn release_held(&mut self) {
+        if let Some(pitch) = self.held_note.take() {
+            if let Some(audio) = self.audio.as_ref() {
+                audio.send(EngineCommand::NoteOff { pitch });
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- actions
+
+    fn snapshot(&mut self) {
+        self.undo.push(self.project.clone());
+        if self.undo.len() > 60 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = storage::save_project(&self.project) {
+            self.status = format!("autosave failed: {e}");
+        }
+    }
+
+    fn set_status(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+    }
+
+    fn select_track(&mut self, id: TrackId) {
+        if self.engine_state() == ST_RECORDING {
+            self.set_status("stop recording before switching tracks");
+            return;
+        }
+        if self.project.track(id).is_some() && self.project.active != Some(id) {
+            self.held_note = None;
+            self.project.active = Some(id);
+            self.push_active();
+        }
+    }
+
+    fn toggle_arm(&mut self, id: TrackId) {
+        if self.engine_state() == ST_RECORDING {
+            self.set_status("stop recording before changing the armed track");
+            return;
+        }
+        if self.project.track(id).is_none() {
+            return;
+        }
+        self.project.set_armed(id);
+        self.push_active();
+        self.save();
+        let msg = if self.project.armed == Some(id) {
+            "armed — record now plays the piano or captures the mic"
+        } else {
+            "disarmed"
+        };
+        self.set_status(msg);
+    }
+
+    fn toggle_mute(&mut self, id: TrackId) {
+        let Some(t) = self.project.track_mut(id) else { return };
+        t.muted = !t.muted;
+        let muted = t.muted;
+        let active = self.project.active == Some(id);
+        self.push_spec(id, active);
+        self.save();
+        self.status = format!("{} {}", if muted { "muted" } else { "unmuted" }, id);
+    }
+
+    fn toggle_monitor(&mut self) {
+        self.monitor = !self.monitor;
+        self.push_active();
+        self.set_status(if self.monitor {
+            "input monitoring on — use headphones; arm an audio track"
+        } else {
+            "input monitoring off"
+        });
+    }
+
+    fn add_track(&mut self, kind: TrackKind) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before adding tracks");
+            return;
+        }
+        self.snapshot();
+        self.project.add_track(kind);
+        self.selected = None;
+        self.push_active();
+        self.save();
+    }
+
+    fn delete_track(&mut self, id: TrackId) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before removing tracks");
+            return;
+        }
+        if matches!(self.project.track(id).map(|t| t.is_audio()), None) {
+            return;
+        }
+        self.snapshot();
+        if let Some(c) = self.selected.and_then(|cid| self.project.clip(cid)) {
+            if c.track == id {
+                self.selected = None;
+            }
+        }
+        self.project.delete_track(id);
+        if self.held_note.is_some() {
+            self.release_held();
+        }
+        self.push_active();
+        self.save();
+        self.set_status("track removed");
+    }
+
+    fn switch_instrument(&mut self, id: TrackId, kind: InstrumentKind) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before changing instrument");
+            return;
+        }
+        self.snapshot();
+        if let Some(t) = self.project.track_mut(id) {
+            t.kind = TrackKind::Instrument(kind);
+            t.params = kind.defaults();
+        }
+        self.selected = None;
+        self.push_active();
+        self.save();
+        self.set_status(format!("instrument → {}", kind.label()));
+    }
+
+    fn play_pause(&mut self) {
+        let st = self.engine_state();
+        match st {
+            ST_PLAYING => {
+                self.release_held();
+                if let Some(a) = self.audio.as_ref() {
+                    a.send(EngineCommand::Pause);
+                }
+                self.set_status("paused");
+            }
+            ST_RECORDING => self.set_status("stop recording first"),
+            _ => {
+                let Some(audio) = self.audio.as_ref() else { return };
+                self.push_active();
+                let plan = Arc::new(PlaybackPlan::from_project(&self.project, &self.takes));
+                audio.send(EngineCommand::Play { from: self.playhead, plan });
+                self.set_status("playing");
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.drag = None;
+        self.release_held();
+        if let Some(a) = self.audio.as_ref() {
+            a.send(EngineCommand::Stop);
+        }
+        self.set_status("stopped");
+    }
+
+    fn record_toggle(&mut self) {
+        let st = self.engine_state();
+        if st == ST_RECORDING {
+            self.release_held();
+            if let Some(a) = self.audio.as_ref() {
+                a.send(EngineCommand::Stop);
+            }
+            return;
+        }
+        if st == ST_PLAYING {
+            self.set_status("stop playback before recording (or press Record from stop/pause)");
+            return;
+        }
+        let Some(audio) = self.audio.as_ref() else { return };
+        let Some(track_id) = self.project.armed else {
+            self.set_status("arm a track first (the `arm` button on its row)");
+            return;
+        };
+        let Some(track) = self.project.track(track_id) else { return };
+        let kind = if track.is_audio() {
+            RecordKind::Audio
+        } else {
+            RecordKind::Instrument
+        };
+        self.push_active();
+        let plan = Arc::new(PlaybackPlan::from_project(&self.project, &self.takes));
+        audio.send(EngineCommand::StartRecord {
+            from: self.playhead,
+            plan,
+            track: track_id,
+            kind,
+        });
+        self.selected = None;
+        self.set_status(match kind {
+            RecordKind::Audio => "recording input — press Stop to finish the take",
+            RecordKind::Instrument => "recording instrument — hold keys on the piano, Stop to finish",
+        });
+    }
+
+    fn export(&mut self) {
+        if self.is_running() {
+            self.set_status("stop the transport before exporting");
+            return;
+        }
+        match export::export_project(&self.project, &self.takes) {
+            Ok(path) => self.set_status(format!("exported → {}", path.display())),
+            Err(e) => self.set_status(format!("export failed: {e}")),
+        }
+    }
+
+    fn note_on(&mut self, pitch: u8) {
+        let Some(active) = self.project.active_track() else { return };
+        if active.instrument().is_none() {
+            self.set_status("select an instrument track to play the piano");
+            return;
+        }
+        let Some(audio) = self.audio.as_ref() else { return };
+        if self.held_note == Some(pitch) {
+            return;
+        }
+        if let Some(old) = self.held_note.take() {
+            audio.send(EngineCommand::NoteOff { pitch: old });
+        }
+        self.held_note = Some(pitch);
+        audio.send(EngineCommand::NoteOn { pitch });
+    }
+
+    fn note_off(&mut self, pitch: u8) {
+        if self.held_note != Some(pitch) {
+            return;
+        }
+        self.held_note = None;
+        if let Some(audio) = self.audio.as_ref() {
+            audio.send(EngineCommand::NoteOff { pitch });
+        }
+    }
+
+    fn seek(&mut self, frame: u64) {
+        if self.is_running() {
+            self.set_status("stop or pause before moving the playhead");
+            return;
+        }
+        self.playhead = frame;
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(28.0, 420.0);
+    }
+
+    fn scroll_by(&mut self, delta_secs: f64) {
+        self.view_start = (self.view_start + delta_secs).max(0.0);
+    }
+
+    fn selected_clip(&self) -> Option<&Clip> {
+        self.selected.and_then(|id| self.project.clip(id))
+    }
+
+    fn split(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before editing");
+            return;
+        }
+        let Some(cid) = self.selected else {
+            self.set_status("select a clip, then split it at the playhead");
+            return;
+        };
+        let Some(c) = self.project.clip(cid) else { return };
+        if self.playhead <= c.start || self.playhead >= c.end() {
+            self.set_status("playhead must sit inside the selected clip (click the ruler)");
+            return;
+        }
+        self.snapshot();
+        if let Some(right) = self.project.split_at(cid, self.playhead) {
+            self.selected = Some(right);
+            self.save();
+            self.status = format!("split at {}", fmt_time(self.playhead));
+        }
+    }
+
+    fn reverse(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before editing");
+            return;
+        }
+        let Some(cid) = self.selected else {
+            self.set_status("select an audio clip to reverse");
+            return;
+        };
+        let Some(c) = self.project.clip(cid) else { return };
+        let ClipKind::Audio { reversed: _, .. } = c.kind else {
+            self.set_status("reverse works on audio clips only");
+            return;
+        };
+        self.snapshot();
+        if let Some(c) = self.project.clip_mut(cid) {
+            if let ClipKind::Audio { reversed, .. } = &mut c.kind {
+                *reversed = !*reversed;
+            }
+        }
+        let now = self.project.clip(cid).map(|c| c.is_reversed()).unwrap_or(false);
+        self.save();
+        self.status = format!("clip {}", if now { "reversed" } else { "back to forward" });
+    }
+
+    fn copy(&mut self) {
+        let Some(c) = self.selected_clip().cloned() else {
+            self.set_status("select a clip to copy");
+            return;
+        };
+        self.clipboard = Some(c);
+        self.set_status("copied clip");
+    }
+
+    fn cut(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before editing");
+            return;
+        }
+        let Some(c) = self.selected_clip().cloned() else {
+            self.set_status("select a clip to cut");
+            return;
+        };
+        self.clipboard = Some(c.clone());
+        self.snapshot();
+        self.project.clips.retain(|x| x.id != c.id);
+        self.selected = None;
+        self.save();
+        self.set_status("cut clip to clipboard");
+    }
+
+    fn delete(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before editing");
+            return;
+        }
+        let Some(cid) = self.selected else {
+            self.set_status("select a clip to delete");
+            return;
+        };
+        self.snapshot();
+        self.project.clips.retain(|x| x.id != cid);
+        self.selected = None;
+        self.save();
+        self.set_status("clip deleted");
+    }
+
+    fn paste(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before editing");
+            return;
+        }
+        let Some(mut clip) = self.clipboard.clone() else {
+            self.set_status("clipboard is empty — copy or cut a clip first");
+            return;
+        };
+        let Some(track) = self.project.active_track().cloned() else {
+            self.set_status("add a track first");
+            return;
+        };
+        let compatible = match (&clip.kind, &track.kind) {
+            (ClipKind::Audio { .. }, TrackKind::Audio) => true,
+            (ClipKind::Instrument { .. }, TrackKind::Instrument(_)) => true,
+            _ => false,
+        };
+        if !compatible {
+            self.set_status(format!("cannot paste this clip on `{}` — select a matching track", track.name));
+            return;
+        }
+        clip.track = track.id;
+        clip.start = self.playhead;
+        if self.project.overlaps(track.id, clip.start, clip.dur, None) {
+            self.set_status("no room there — move the playhead or choose another track");
+            return;
+        }
+        self.snapshot();
+        clip.id = self.project.alloc_id();
+        let id = clip.id;
+        self.project.clips.push(clip);
+        self.selected = Some(id);
+        self.save();
+        self.set_status(format!("pasted at {} on {}", fmt_time(self.playhead), track.name));
+    }
+
+    fn undo(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before undoing");
+            return;
+        }
+        if let Some(prev) = self.undo.pop() {
+            let cur = std::mem::replace(&mut self.project, prev);
+            self.redo.push(cur);
+            self.selected = None;
+            normalize_project(&mut self.project);
+            self.push_active();
+            self.save();
+            self.set_status("undo");
+        } else {
+            self.set_status("nothing to undo");
+        }
+    }
+
+    fn redo(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before redoing");
+            return;
+        }
+        if let Some(next) = self.redo.pop() {
+            let cur = std::mem::replace(&mut self.project, next);
+            self.undo.push(cur);
+            self.selected = None;
+            normalize_project(&mut self.project);
+            self.push_active();
+            self.save();
+            self.set_status("redo");
+        } else {
+            self.set_status("nothing to redo");
+        }
+    }
+
+    fn set_slider(&mut self, target: SliderTarget, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        match target {
+            SliderTarget::Master => {
+                self.project.master_gain = v;
+                if let Some(a) = self.audio.as_ref() {
+                    a.send(EngineCommand::SetMasterGain(v));
+                }
+            }
+            SliderTarget::Gain(id) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    t.gain = v;
+                }
+                self.push_spec(id, active);
+            }
+            SliderTarget::Inst(id, idx) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    if idx < 3 {
+                        t.params[idx] = v;
+                    }
+                }
+                self.push_spec(id, active);
+            }
+            SliderTarget::Dist(id, field) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    let d = &mut t.distortion;
+                    match field {
+                        0 => d.drive = v,
+                        1 => d.tone = v,
+                        2 => d.mix = v,
+                        _ => d.level = v,
+                    }
+                }
+                self.push_spec(id, active);
+            }
+            SliderTarget::Rev(id, field) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    let r = &mut t.reverb;
+                    match field {
+                        0 => r.decay = v,
+                        1 => r.damping = v,
+                        _ => r.mix = v,
+                    }
+                }
+                self.push_spec(id, active);
+            }
+        }
+        self.save();
+    }
+
+    fn toggle_distortion(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.distortion.bypass = !t.distortion.bypass;
+        }
+        self.push_spec(id, active);
+        self.save();
+    }
+
+    fn toggle_reverb(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.reverb.bypass = !t.reverb.bypass;
+        }
+        self.push_spec(id, active);
+        self.save();
+    }
+
+    // ------------------------------------------------------ timeline geometry
+
+    fn frame_to_x(&self, frame: u64) -> f32 {
+        ((frame as f64 / SR as f64) - self.view_start) as f32 * self.zoom
+    }
+
+    fn x_to_frame(&self, x: f32) -> u64 {
+        let secs = self.view_start + (x as f64 / self.zoom as f64);
+        (secs.max(0.0) * SR as f64).round() as u64
+    }
+
+    fn lane_at(&self, y: f32) -> Option<usize> {
+        if y < RULER_H {
+            None
+        } else {
+            let i = ((y - RULER_H) / TRACK_H) as usize;
+            if i < self.project.tracks.len() { Some(i) } else { None }
+        }
+    }
+
+    fn timeline_mouse_down(&mut self, ev: &MouseDownEvent) {
+        if self.is_running() {
+            return;
+        }
+        let origin = self.tl_origin.get();
+        let lx = (ev.position.x - origin.x).as_f32();
+        let ly = (ev.position.y - origin.y).as_f32();
+        if lx < 0.0 || ly < 0.0 {
+            return;
+        }
+        if ly < RULER_H {
+            self.seek(self.x_to_frame(lx));
+            return;
+        }
+        let Some(lane) = self.lane_at(ly) else {
+            self.selected = None;
+            return;
+        };
+        let track_id = self.project.tracks[lane].id;
+        let frame = self.x_to_frame(lx);
+        let hit = self.project.clip_at(track_id, frame).cloned();
+        match hit {
+            Some(clip) => {
+                let (x0, x1) = (self.frame_to_x(clip.start), self.frame_to_x(clip.end()));
+                let mode = if lx - x0 <= HANDLE_W {
+                    DragMode::TrimL
+                } else if x1 - lx <= HANDLE_W {
+                    DragMode::TrimR
+                } else {
+                    DragMode::Move
+                };
+                self.selected = Some(clip.id);
+                self.project.active = Some(clip.track);
+                self.push_active();
+                self.drag = Some(DragState {
+                    clip: clip.id,
+                    mode,
+                    grab_frame: frame as i64,
+                    origin: clip,
+                    undo_pushed: false,
+                });
+            }
+            None => {
+                self.selected = None;
+                self.drag = None;
+                self.select_track(track_id);
+            }
+        }
+    }
+
+    fn timeline_mouse_move(&mut self, ev: &MouseMoveEvent) {
+        let Some(drag) = self.drag.clone() else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let origin = self.tl_origin.get();
+        let lx = (ev.position.x - origin.x).as_f32();
+        let ly = (ev.position.y - origin.y).as_f32();
+        let pointer = self.x_to_frame(lx.max(0.0)) as i64;
+        let delta = pointer - drag.grab_frame;
+        let orig = &drag.origin;
+        let mut new_clip = orig.clone();
+        match drag.mode {
+            DragMode::Move => {
+                let start = (orig.start as i64 + delta).max(0) as u64;
+                let lane = self.lane_at(ly).unwrap_or_else(|| {
+                    self.project.tracks.iter().position(|t| t.id == orig.track).unwrap_or(0)
+                });
+                let mut target_track = self.project.tracks[lane].id;
+                let compatible = match (&orig.kind, &self.project.tracks[lane].kind) {
+                    (ClipKind::Audio { .. }, TrackKind::Audio) => true,
+                    (ClipKind::Instrument { .. }, TrackKind::Instrument(_)) => true,
+                    _ => false,
+                };
+                if !compatible {
+                    target_track = orig.track;
+                }
+                if self.project.overlaps(target_track, start, orig.dur, Some(drag.clip)) {
+                    return;
+                }
+                new_clip.start = start;
+                new_clip.track = target_track;
+            }
+            DragMode::TrimL => {
+                let end = orig.end();
+                let max_start = end.saturating_sub(MIN_CLIP_FRAMES).max(orig.start);
+                let ns = (pointer.max(orig.start as i64) as u64).min(max_start);
+                new_clip = crate::model::trimmed_clip(orig, ns, end);
+            }
+            DragMode::TrimR => {
+                let min_end = (orig.start + MIN_CLIP_FRAMES).min(orig.end());
+                let ne = (pointer.max(0) as u64).clamp(min_end, orig.end());
+                new_clip = crate::model::trimmed_clip(orig, orig.start, ne);
+            }
+        }
+        let changed = new_clip.start != orig.start
+            || new_clip.dur != orig.dur
+            || new_clip.track != orig.track
+            || !same_clip_kind(&new_clip.kind, &orig.kind);
+        if !changed {
+            return;
+        }
+        if !drag.undo_pushed {
+            self.snapshot();
+            if let Some(d) = self.drag.as_mut() {
+                d.undo_pushed = true;
+            }
+            self.selected = Some(drag.clip);
+        }
+        if let Some(c) = self.project.clip_mut(drag.clip) {
+            c.start = new_clip.start;
+            c.dur = new_clip.dur;
+            c.track = new_clip.track;
+            c.kind = new_clip.kind;
+        }
+    }
+
+    fn timeline_drag_end(&mut self) {
+        let Some(drag) = self.drag.take() else { return };
+        if drag.undo_pushed {
+            if let Some(c) = self.project.clip(drag.clip) {
+                let tid = c.track;
+                self.project.active = Some(tid);
+                self.push_active();
+            }
+            self.save();
+            if let Some(c) = self.project.clip(drag.clip) {
+                self.status = format!("moved clip to {} · {}", fmt_time(c.start), fmt_time(c.dur));
+            }
+        }
+    }
+
+    fn timeline_scroll(&mut self, ev: &ScrollEvent) {
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(p) => (p.x.as_f32() as f64, p.y.as_f32() as f64),
+            ScrollDelta::Lines(p) => (p.x as f64 * 28.0, p.y as f64 * 28.0),
+        };
+        let delta = if dx.abs() > 0.01 { -dx } else { -dy };
+        self.view_start = (self.view_start + delta / self.zoom as f64).max(0.0);
+    }
+
+    fn can_play_keyboard(&self) -> bool {
+        self.project
+            .active_track()
+            .map(|t| t.instrument().is_some())
+            .unwrap_or(false)
+    }
+
+    fn snap_timeline(&self) -> TimelineSnap {
+        TimelineSnap {
+            project: self.project.clone(),
+            takes: self.takes.clone(),
+            peaks: self.peaks.clone(),
+            selected: self.selected,
+            playhead: self.playhead,
+            zoom: self.zoom,
+            view_start: self.view_start,
+            state: self.engine_state(),
+        }
+    }
+}
+
+fn normalize_project(p: &mut Project) {
+    if p.tracks.is_empty() {
+        *p = Project::default();
+        return;
+    }
+    if p.active.map(|id| p.track(id).is_none()).unwrap_or(true) {
+        p.active = p.tracks.first().map(|t| t.id);
+    }
+    if p.armed.map(|id| p.track(id).is_none()).unwrap_or(false) {
+        p.armed = None;
+    }
+}
+
+fn same_clip_kind(a: &ClipKind, b: &ClipKind) -> bool {
+    match (a, b) {
+        (
+            ClipKind::Audio {
+                take: ta,
+                src_start: sa,
+                reversed: ra,
+            },
+            ClipKind::Audio {
+                take: tb,
+                src_start: sb,
+                reversed: rb,
+            },
+        ) => ta == tb && sa == sb && ra == rb,
+        (ClipKind::Instrument { notes: na }, ClipKind::Instrument { notes: nb }) => {
+            na.len() == nb.len()
+                && na.iter().zip(nb).all(|(x, y)| {
+                    x.pitch == y.pitch && x.start == y.start && x.len == y.len
+                })
+        }
+        _ => false,
+    }
+}
+
+fn compute_peaks(samples: &[f32]) -> Vec<f32> {
+    samples
+        .chunks(PEAK_BUCKET)
+        .map(|chunk| chunk.iter().fold(0.0f32, |a, x| a.max(x.abs())))
+        .collect()
+}
+
+fn fmt_time(frames: u64) -> String {
+    let secs = frames as f64 / SR as f64;
+    let mins = (secs / 60.0) as u64;
+    let s = secs - mins as f64 * 60.0;
+    format!("{mins:02}:{s:04.1}")
+}
+
+// --------------------------------------------------------------- UI helpers
+
+fn paint_quad_solid(
+    window: &mut Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: u32,
+    alpha: f32,
+    border: u32,
+    border_w: f32,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    window.paint_quad(gpui::quad(
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        },
+        px(0.0),
+        rgb(fill).alpha(alpha),
+        px(border_w),
+        rgb(border),
+        BorderStyle::default(),
+    ));
+}
+
+fn button<L: Into<SharedString>, F: Fn(&mut DawApp, &mut Context<DawApp>) + 'static>(
+    id: (&'static str, usize),
+    label: L,
+    active: bool,
+    enabled: bool,
+    cx: &mut Context<DawApp>,
+    action: F,
+) -> impl IntoElement + use<L, F> {
+    let fg = if !enabled {
+        BORDER
+    } else if active {
+        FG
+    } else {
+        MUTED
+    };
+    let mut el = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .border_1()
+        .border_color(rgb(if active { ACCENT } else { BORDER }))
+        .bg(rgb(if active { HOVER } else { BG }))
+        .text_color(rgb(fg))
+        .text_size(px(10.0))
+        .child(label.into());
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                action(this, cx);
+                cx.notify();
+            }));
+    }
+    el
+}
+
+fn slider(
+    id: (&'static str, usize),
+    label: &'static str,
+    value: f32,
+    target: SliderTarget,
+    cx: &mut Context<DawApp>,
+) -> impl IntoElement + use<> {
+    let v = value.clamp(0.0, 1.0);
+    let origin: Rc<Cell<Point<Pixels>>> = Rc::new(Cell::new(Point::default()));
+    let width: Rc<Cell<f32>> = Rc::new(Cell::new(100.0));
+    let o1 = origin.clone();
+    let w1 = width.clone();
+    let o2 = origin.clone();
+    let w2 = width.clone();
+    let o3 = origin.clone();
+    let w3 = width.clone();
+    let canvas_el = canvas(
+        move |bounds: Bounds<Pixels>, _window, _cx| {
+            o1.set(bounds.origin);
+            w1.set(bounds.size.width.as_f32());
+        },
+        move |bounds: Bounds<Pixels>, _state, window, _cx| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32() + 3.0;
+            let w = bounds.size.width.as_f32();
+            paint_quad_solid(window, x, y, w, 8.0, ROW, 1.0, BORDER, 1.0);
+            paint_quad_solid(window, x + 1.0, y + 1.0, (w - 2.0).max(0.0) * v, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+        },
+    )
+    .size(px(10.0))
+    .w_full();
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .w_full()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .child(label)
+                .child(format!("{:.0}", v * 100.0)),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(14.0))
+                .cursor_pointer()
+                .child(canvas_el)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        let x = (ev.position.x.as_f32() - o2.get().x.as_f32()) / w2.get().max(1.0);
+                        this.set_slider(target, x);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let x = (ev.position.x.as_f32() - o3.get().x.as_f32()) / w3.get().max(1.0);
+                        this.set_slider(target, x);
+                        cx.notify();
+                    }
+                })),
+        )
+}
+
+fn section_title(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(10.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(ACCENT))
+        .child(text)
+}
+
+// ----------------------------------------------------------------- rendering
+
+impl Render for DawApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp_h = window.viewport_size().height.as_f32();
+        let state = self.engine_state();
+        let running = self.is_running();
+        let recording = state == ST_RECORDING;
+        let playing = state == ST_PLAYING;
+        let can_edit = self.can_edit();
+        let active_id = self.project.active_track_id();
+        let tracks = self.project.tracks.clone();
+        let clips = self.project.clips.clone();
+        let selected = self.selected;
+        let playhead = self.playhead;
+        let zoom = self.zoom;
+        let view_start = self.view_start;
+        let has_undo = !self.undo.is_empty();
+        let has_redo = !self.redo.is_empty();
+        let has_sel = self.selected_clip().is_some();
+        let sel_is_audio = self.selected_clip().map(|c| c.is_audio()).unwrap_or(false);
+        let time_txt = fmt_time(playhead);
+        let kb_enabled = self.can_play_keyboard() && self.audio.is_some();
+        let held = self.held_note;
+        let octave = self.piano_octave;
+
+        // ---- top row: title + transport + master + export
+        let mut top = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(42.0))
+            .px(px(12.0))
+            .bg(rgb(BG))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(ACCENT))
+                    .mr(px(8.0))
+                    .child("reckoner daw"),
+            )
+            .child(button(
+                ("b", 1),
+                "record",
+                recording,
+                self.audio.is_some() && !playing,
+                cx,
+                |app, _cx| app.record_toggle(),
+            ))
+            .child(button(
+                ("b", 2),
+                if playing { "pause" } else { "play" },
+                playing,
+                self.audio.is_some() && !recording,
+                cx,
+                |app, _cx| app.play_pause(),
+            ))
+            .child(button(
+                ("b", 3),
+                "stop",
+                false,
+                self.audio.is_some() && (running || state == ST_PAUSED),
+                cx,
+                |app, _cx| app.stop(),
+            ))
+            .child(
+                div()
+                    .ml(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(if recording { RED } else { FG }))
+                    .child(time_txt),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(MUTED))
+                    .ml(px(2.0))
+                    .child(match state {
+                        ST_PLAYING => "playing",
+                        ST_PAUSED => "paused",
+                        ST_RECORDING => "recording",
+                        _ => "stopped",
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                div().w(px(120.0)).child(slider(
+                    ("sld", 0),
+                    "master",
+                    self.project.master_gain,
+                    SliderTarget::Master,
+                    cx,
+                )),
+            )
+            .child(button(
+                ("b", 4),
+                "export wav",
+                false,
+                !running && self.project.end_frame() > 0,
+                cx,
+                |app, _cx| app.export(),
+            ));
+        let _ = &mut top;
+
+        // ---- second row: edit tools + zoom + track adders
+        let edit_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(34.0))
+            .px(px(12.0))
+            .bg(rgb(BG))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(button(
+                ("b", 10),
+                "split",
+                false,
+                can_edit && has_sel,
+                cx,
+                |app, _cx| app.split(),
+            ))
+            .child(button(
+                ("b", 11),
+                "cut",
+                false,
+                can_edit && has_sel,
+                cx,
+                |app, _cx| app.cut(),
+            ))
+            .child(button(
+                ("b", 12),
+                "copy",
+                false,
+                has_sel,
+                cx,
+                |app, _cx| app.copy(),
+            ))
+            .child(button(
+                ("b", 13),
+                "paste",
+                false,
+                can_edit && self.clipboard.is_some(),
+                cx,
+                |app, _cx| app.paste(),
+            ))
+            .child(button(
+                ("b", 14),
+                "reverse",
+                sel_is_audio,
+                can_edit && sel_is_audio,
+                cx,
+                |app, _cx| app.reverse(),
+            ))
+            .child(button(
+                ("b", 15),
+                "delete",
+                false,
+                can_edit && has_sel,
+                cx,
+                |app, _cx| app.delete(),
+            ))
+            .child(div().w(px(8.0)))
+            .child(button(
+                ("b", 16),
+                "undo",
+                false,
+                can_edit && has_undo,
+                cx,
+                |app, _cx| app.undo(),
+            ))
+            .child(button(
+                ("b", 17),
+                "redo",
+                false,
+                can_edit && has_redo,
+                cx,
+                |app, _cx| app.redo(),
+            ))
+            .child(div().w(px(8.0)))
+            .child(button(("b", 18), "zoom -", false, true, cx, |app, _cx| app.zoom_by(0.8)))
+            .child(button(("b", 19), "zoom +", false, true, cx, |app, _cx| app.zoom_by(1.25)))
+            .child(button(("b", 20), "‹ scroll", false, true, cx, |app, _cx| app.scroll_by(-2.0)))
+            .child(button(("b", 21), "scroll ›", false, true, cx, |app, _cx| app.scroll_by(2.0)))
+            .child(div().w(px(8.0)))
+            .child(button(
+                ("b", 22),
+                "+ audio",
+                false,
+                can_edit,
+                cx,
+                |app, _cx| app.add_track(TrackKind::Audio),
+            ))
+            .child(button(
+                ("b", 23),
+                "+ instrument",
+                false,
+                can_edit,
+                cx,
+                |app, _cx| app.add_track(TrackKind::Instrument(InstrumentKind::Keys)),
+            ));
+
+        // ---- track rail
+        let mut rail_children: Vec<gpui::AnyElement> = Vec::new();
+        rail_children.push(
+            div()
+                .h(px(RULER_H))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child("tracks")
+                .into_any_element(),
+        );
+        for t in &tracks {
+            let id = t.id;
+            let active = active_id == Some(id);
+            let armed = self.project.armed == Some(id);
+            let kind_txt = match &t.kind {
+                TrackKind::Audio => "audio · mic".to_string(),
+                TrackKind::Instrument(k) => format!("instrument · {}", k.label()),
+            };
+            let mut head = div()
+                .id(("track", id as usize))
+                .relative()
+                .h(px(TRACK_H))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(rgb(if active { HOVER } else { BG }))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                        this.select_track(id);
+                        cx.notify();
+                    }),
+                );
+            if active {
+                head = head.border_l_2().border_color(rgb(ACCENT));
+            }
+            head = head
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if active { FG } else { MUTED }))
+                                .child(t.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(rgb(MUTED))
+                                .child(format!("{:.0}%", t.gain * 100.0)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .child(kind_txt),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .mt(px(1.0))
+                        .child(
+                            div()
+                                .id(("armbtn", id as usize))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .border_1()
+                                .border_color(rgb(if armed { RED } else { BORDER }))
+                                .bg(rgb(if armed { HOVER } else { ROW }))
+                                .text_size(px(9.0))
+                                .text_color(rgb(if armed { RED } else { MUTED }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                    this.toggle_arm(id);
+                                    cx.notify();
+                                }))
+                                .child(if armed { "armed ●" } else { "arm" }),
+                        )
+                        .child(
+                            div()
+                                .id(("mutebtn", id as usize))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .border_1()
+                                .border_color(rgb(if t.muted { BORDER } else { BORDER }))
+                                .bg(rgb(if t.muted { HOVER } else { ROW }))
+                                .text_size(px(9.0))
+                                .text_color(rgb(if t.muted { FG } else { MUTED }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                    this.toggle_mute(id);
+                                    cx.notify();
+                                }))
+                                .child(if t.muted { "muted" } else { "mute" }),
+                        )
+                        .when(t.is_audio(), |d| {
+                            d.child(
+                                div()
+                                    .id(("monbtn", id as usize))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(18.0))
+                                    .px(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(if self.monitor { HOVER } else { ROW }))
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(if self.monitor { FG } else { MUTED }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                        this.toggle_monitor();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.monitor { "mon on" } else { "mon" }),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id(("rmbtn", id as usize))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(18.0))
+                                .px(px(5.0))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(ROW))
+                                .text_size(px(9.0))
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(HOVER)))
+                                .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                                    this.delete_track(id);
+                                    cx.notify();
+                                }))
+                                .child("x"),
+                        ),
+                );
+            rail_children.push(head.into_any_element());
+        }
+        let rail = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(RAIL_W))
+            .flex_none()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .children(rail_children);
+
+        // ---- timeline canvas
+        let snap = self.snap_timeline();
+        let tl_h = (vp_h - 42.0 - 34.0 - (KEY_H + 12.0) - 20.0)
+            .max(RULER_H + tracks.len() as f32 * TRACK_H)
+            .max(300.0);
+        let origin_cell = self.tl_origin.clone();
+        let size_cell = self.tl_size.clone();
+        let canvas_el = canvas(
+            {
+                let origin_cell = origin_cell.clone();
+                let size_cell = size_cell.clone();
+                move |bounds: Bounds<Pixels>, _window, _cx| {
+                    origin_cell.set(bounds.origin);
+                    size_cell.set((bounds.size.width.as_f32(), bounds.size.height.as_f32()));
+                }
+            },
+            move |bounds: Bounds<Pixels>, _state, window, _cx| {
+                paint_timeline(window, bounds, &snap);
+            },
+        )
+        .size_full();
+
+        // overlay labels (absolutely positioned, clipped by the timeline wrapper)
+        let tl_w = self.tl_size.get().0;
+        let mut labels: Vec<gpui::Div> = Vec::new();
+        // ruler ticks
+        let step = tick_step(self.zoom);
+        let first = (view_start / step).floor() * step;
+        let max_t = view_start + tl_w as f64 / zoom as f64 + step;
+        let mut sec = first.max(0.0);
+        while sec <= max_t {
+            let x = ((sec - view_start) * zoom as f64) as f32;
+            if x >= 0.0 && x <= tl_w {
+                labels.push(
+                    div()
+                        .absolute()
+                        .left(px(x + 4.0))
+                        .top(px(5.0))
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .child(fmt_ruler(sec)),
+                );
+            }
+            sec += step;
+        }
+        // clip labels
+        for c in &clips {
+            let Some(lane) = tracks.iter().position(|t| t.id == c.track) else { continue };
+            let x0 = ((c.start as f64 / SR as f64 - view_start) * zoom as f64) as f32;
+            let x1 = ((c.end() as f64 / SR as f64 - view_start) * zoom as f64) as f32;
+            if x1 < 0.0 || x0 > tl_w + 20.0 {
+                continue;
+            }
+            let y = RULER_H + lane as f32 * TRACK_H + 7.0;
+            let name = tracks[lane].name.clone();
+            let suffix = match &c.kind {
+                ClipKind::Audio { reversed, .. } => {
+                    if *reversed { format!("{name} · rev") } else { name }
+                }
+                ClipKind::Instrument { notes } => format!("{name} · {} notes", notes.len()),
+            };
+            labels.push(
+                div()
+                    .absolute()
+                    .left(px((x0 + 6.0).max(4.0)))
+                    .top(px(y + 3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(if selected == Some(c.id) { FG } else { MUTED }))
+                    .child(suffix),
+            );
+        }
+        let timeline = div()
+            .id("timeline")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(tl_h))
+            .overflow_hidden()
+            .bg(rgb(BG))
+            .cursor_crosshair()
+            .child(canvas_el)
+            .children(labels)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    this.timeline_mouse_down(ev);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                if this.drag.is_some() {
+                    this.timeline_mouse_move(ev);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.timeline_drag_end();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    this.timeline_drag_end();
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                this.timeline_scroll(ev);
+                cx.notify();
+            }));
+
+        // ---- inspector
+        let mut insp_children: Vec<gpui::Div> = Vec::new();
+        insp_children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title("track"))
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(rgb(MUTED))
+                        .child(match state {
+                            ST_PLAYING => "playing",
+                            ST_PAUSED => "paused",
+                            ST_RECORDING => "recording",
+                            _ => "edit · click ruler to seek",
+                        }),
+                ),
+        );
+        if let Some(t) = self.project.active_track().cloned() {
+            let tid = t.id;
+            insp_children.push(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(FG))
+                    .child(t.name.clone()),
+            );
+            if let TrackKind::Instrument(kind) = t.kind {
+                insp_children.push(div().text_size(px(9.5)).text_color(rgb(MUTED)).child(format!("instrument · {}", kind.label())));
+                let mut inst_btns: Vec<gpui::AnyElement> = Vec::new();
+                for (i, k) in InstrumentKind::ALL.iter().enumerate() {
+                    let k = *k;
+                    let sel = k == kind;
+                    let mut b = div()
+                        .id(("instbtn", i))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .border_1()
+                        .border_color(rgb(if sel { ACCENT } else { BORDER }))
+                        .bg(rgb(if sel { HOVER } else { ROW }))
+                        .text_size(px(9.0))
+                        .text_color(rgb(if sel { FG } else { MUTED }))
+                        .child(k.label());
+                    if can_edit {
+                        b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                            this.switch_instrument(tid, k);
+                            cx.notify();
+                        }));
+                    }
+                    inst_btns.push(b.into_any_element());
+                }
+                insp_children.push(div().flex().flex_row().flex_wrap().gap(px(4.0)).children(inst_btns));
+                let labels = kind.param_labels();
+                for (i, label) in labels.iter().enumerate() {
+                    insp_children.push(
+                        div().w_full().child(slider(
+                            ("sldinst", (tid as usize) * 4 + i),
+                            label,
+                            t.params[i],
+                            SliderTarget::Inst(tid, i),
+                            cx,
+                        )),
+                    );
+                }
+            } else {
+                insp_children.push(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgb(MUTED))
+                        .child(if self.audio.as_ref().map(|a| a.input_ok).unwrap_or(false) {
+                            "audio · default mic/line input · 48 kHz"
+                        } else {
+                            "audio · no input device found"
+                        }),
+                );
+            }
+            insp_children.push(div().h(px(2.0)));
+            insp_children.push(div().w_full().child(slider(
+                ("sldgain", tid as usize),
+                "gain",
+                t.gain,
+                SliderTarget::Gain(tid),
+                cx,
+            )));
+
+            // distortion
+            let on = !t.distortion.bypass;
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("distortion"))
+                    .child(button(
+                        ("b", 30),
+                        if on { "on" } else { "bypass" },
+                        on,
+                        true,
+                        cx,
+                        move |app, _cx| app.toggle_distortion(tid),
+                    )),
+            );
+            let dl = ["drive", "tone", "mix", "level"];
+            let dvals = [
+                t.distortion.drive,
+                t.distortion.tone,
+                t.distortion.mix,
+                t.distortion.level,
+            ];
+            for i in 0..4 {
+                insp_children.push(
+                    div().w_full().child(slider(
+                        ("sdldist", (tid as usize) * 8 + i),
+                        dl[i],
+                        dvals[i],
+                        SliderTarget::Dist(tid, i),
+                        cx,
+                    )),
+                );
+            }
+
+            // reverb
+            let on = !t.reverb.bypass;
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("reverb"))
+                    .child(button(
+                        ("b", 31),
+                        if on { "on" } else { "bypass" },
+                        on,
+                        true,
+                        cx,
+                        move |app, _cx| app.toggle_reverb(tid),
+                    )),
+            );
+            let rl = ["decay", "damping", "mix"];
+            let rvals = [t.reverb.decay, t.reverb.damping, t.reverb.mix];
+            for i in 0..3 {
+                insp_children.push(
+                    div().w_full().child(slider(
+                        ("sldrev", (tid as usize) * 8 + i),
+                        rl[i],
+                        rvals[i],
+                        SliderTarget::Rev(tid, i),
+                        cx,
+                    )),
+                );
+            }
+        } else {
+            insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("no track selected"));
+        }
+        let inspector = div()
+            .id("inspector")
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .w(px(INSPECT_W))
+            .flex_none()
+            .h_full()
+            .p(px(12.0))
+            .bg(rgb(BG))
+            .border_l_1()
+            .border_color(rgb(ACCENT))
+            .overflow_y_scroll()
+            .children(insp_children);
+
+        let workspace = div()
+            .id("workspace")
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .child(rail)
+            .child(timeline)
+            .child(inspector);
+
+        // ---- bottom piano
+        let mut white_keys: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        let mut black_keys: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        let white_offsets = [0i32, 2, 4, 5, 7, 9, 11];
+        let black_pos = [(0usize, 1i32), (1, 3), (3, 6), (4, 8), (5, 10)];
+        for o in 0..2i32 {
+            for (wi, off) in white_offsets.iter().enumerate() {
+                let midi = (octave + o * 12 + *off) as u8;
+                let is_held = held == Some(midi);
+                let label = note_name(midi);
+                let key_enabled = kb_enabled;
+                let mut key = div()
+                    .id(("white", midi as usize))
+                    .absolute()
+                    .left(px((o as usize * 7 + wi) as f32 * WHITE_W))
+                    .top(px(0.0))
+                    .w(px(WHITE_W - 1.0))
+                    .h(px(KEY_H))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(if is_held { ACCENT } else { FG }))
+                    .text_size(px(9.0))
+                    .text_color(rgb(if is_held { BG } else { MUTED }))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .pb(px(4.0))
+                    .child(label);
+                if key_enabled {
+                    key = key.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                            this.note_on(midi);
+                            cx.notify();
+                        }),
+                    ).on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                            this.note_off(midi);
+                            cx.notify();
+                        }),
+                    ).on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                            this.note_off(midi);
+                            cx.notify();
+                        }),
+                    );
+                }
+                white_keys.push(key);
+            }
+            for (wi, sem) in black_pos.iter().copied() {
+                let midi = (octave + o * 12 + sem) as u8;
+                let is_held = held == Some(midi);
+                let key_enabled = kb_enabled;
+                let mut key = div()
+                    .id(("black", midi as usize))
+                    .occlude()
+                    .absolute()
+                    .left(px((o as usize * 7 + wi + 1) as f32 * WHITE_W - 14.5))
+                    .top(px(0.0))
+                    .w(px(29.0))
+                    .h(px(62.0))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(if is_held { ACCENT } else { ROW }))
+                    .text_size(px(8.0))
+                    .text_color(rgb(if is_held { FG } else { MUTED }))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .pb(px(4.0))
+                    .child(note_name(midi));
+                if key_enabled {
+                    key = key.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                            this.note_on(midi);
+                            cx.notify();
+                        }),
+                    ).on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                            this.note_off(midi);
+                            cx.notify();
+                        }),
+                    ).on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                            this.note_off(midi);
+                            cx.notify();
+                        }),
+                    );
+                }
+                black_keys.push(key);
+            }
+        }
+        let kb_width = 14.0 * WHITE_W;
+        let keyboard = div()
+            .h(px(KEY_H + 12.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .bg(rgb(BG))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .w(px(128.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(section_title("keyboard"))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(if kb_enabled { FG } else { MUTED }))
+                            .child(match self.project.active_track() {
+                                Some(t) => format!("{} · {}", t.name, match &t.kind {
+                                    TrackKind::Audio => "no instrument".to_string(),
+                                    TrackKind::Instrument(k) => k.label().to_string(),
+                                }),
+                                None => "no track".to_string(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(5.0))
+                            .child(button(("b", 40), "oct -", false, true, cx, |app, _cx| {
+                                app.piano_octave = (app.piano_octave - 12).max(24);
+                                app.set_status(format!("octave {}", octave_from(app.piano_octave)));
+                            }))
+                            .child(button(("b", 41), "oct +", false, true, cx, |app, _cx| {
+                                app.piano_octave = (app.piano_octave + 12).min(84);
+                                app.set_status(format!("octave {}", octave_from(app.piano_octave)));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED))
+                            .child("hold mouse to play · mouse edits only"),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(kb_width))
+                    .h(px(KEY_H))
+                    .flex_none()
+                    .children(white_keys)
+                    .children(black_keys),
+            );
+
+        // ---- status bar
+        let status = div()
+            .h(px(20.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(ROW))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(9.5))
+            .text_color(rgb(MUTED))
+            .child(if self.status.is_empty() {
+                "mouse only · no keybinds".to_string()
+            } else {
+                self.status.clone()
+            })
+            .child(format!(
+                "{} tracks · {} clips · zoom {:.0}px/s · view {:.1}s",
+                self.project.tracks.len(),
+                self.project.clips.len(),
+                self.zoom,
+                self.view_start
+            ));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .font_family(FONT)
+            .text_color(rgb(FG))
+            .child(top)
+            .child(edit_row)
+            .child(workspace)
+            .child(keyboard)
+            .child(status)
+    }
+}
+
+fn octave_from(midi: i32) -> String {
+    // C3 = MIDI 48 (Yamaha convention)
+    let oct = midi / 12 - 1;
+    format!("C{oct}")
+}
+
+fn note_name(midi: u8) -> &'static str {
+    const N: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    N[(midi % 12) as usize]
+}
+
+fn tick_step(zoom: f32) -> f64 {
+    for s in [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0] {
+        if s * zoom as f64 >= 78.0 {
+            return s;
+        }
+    }
+    120.0
+}
+
+fn fmt_ruler(sec: f64) -> String {
+    let m = (sec / 60.0) as u64;
+    let s = sec - m as f64 * 60.0;
+    if (s - s.round()).abs() < 0.01 {
+        format!("{}:{:02}", m, s.round() as u64)
+    } else {
+        format!("{}:{:04.1}", m, s)
+    }
+}
+
+fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSnap) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let zoom = snap.zoom;
+    let view = snap.view_start;
+    let fx = |frame: u64| -> f32 { ((frame as f64 / SR as f64) - view) as f32 * zoom };
+    let f_from_x = |x: f32| -> u64 { ((view + x as f64 / zoom as f64).max(0.0) * SR as f64).round() as u64 };
+
+    paint_quad_solid(window, ox, oy, w, h, BG, 1.0, BG, 0.0);
+
+    // lanes
+    for (i, t) in snap.project.tracks.iter().enumerate() {
+        let y = oy + RULER_H + i as f32 * TRACK_H;
+        paint_quad_solid(window, ox, y, w, TRACK_H, ROW, 1.0, ROW, 0.0);
+        paint_quad_solid(window, ox, y + TRACK_H - 1.0, w, 1.0, BORDER, 0.55, BORDER, 0.0);
+    }
+    // ruler
+    paint_quad_solid(window, ox, oy, w, RULER_H, BG, 1.0, BG, 0.0);
+    paint_quad_solid(window, ox, oy + RULER_H - 1.0, w, 1.0, BORDER, 1.0, BORDER, 0.0);
+
+    // vertical grid + ruler ticks
+    let step = tick_step(zoom);
+    let first = (view / step).floor() * step;
+    let mut sec = first.max(0.0);
+    while sec <= view + w as f64 / zoom as f64 + step {
+        let x = ox + ((sec - view) * zoom as f64) as f32;
+        if x >= ox && x <= ox + w {
+            paint_quad_solid(window, x, oy, 1.0, h, BORDER, 0.25, BORDER, 0.0);
+            paint_quad_solid(window, x, oy + RULER_H - 7.0, 1.0, 7.0, MUTED, 0.7, BORDER, 0.0);
+        }
+        sec += step;
+    }
+
+    // clips
+    for c in &snap.project.clips {
+        let Some(lane) = snap.project.tracks.iter().position(|t| t.id == c.track) else { continue };
+        let x0 = ox + fx(c.start);
+        let x1 = ox + fx(c.end());
+        if x1 < ox || x0 > ox + w {
+            continue;
+        }
+        let y = oy + RULER_H + lane as f32 * TRACK_H + 7.0;
+        let ch = TRACK_H - 14.0;
+        let sel = snap.selected == Some(c.id);
+        let bg = if sel { HOVER } else { ROW };
+        paint_quad_solid(window, x0, y, (x1 - x0).max(2.0), ch, bg, 1.0, if sel { ACCENT } else { BORDER }, if sel { 2.0 } else { 1.0 });
+        let pad = 3.0;
+        match &c.kind {
+            ClipKind::Audio { take, src_start, reversed } => {
+                if let Some(peaks) = snap.peaks.get(take) {
+                    let center = y + ch * 0.53;
+                    let half = ch * 0.36;
+                    let step_px = 2.0f32;
+                    let mut px_x = x0 + 2.0;
+                    let end_x = x1 - 2.0;
+                    while px_x < end_x {
+                        if px_x >= ox && px_x <= ox + w {
+                            let frac = ((px_x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64;
+                            let audible = (frac * c.dur as f64) as u64;
+                            let src = if *reversed {
+                                src_start + c.dur.saturating_sub(audible + 1)
+                            } else {
+                                src_start + audible
+                            };
+                            let bucket = (src as usize) / PEAK_BUCKET;
+                            let amp = peaks.get(bucket).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                            let a = (amp.sqrt() * half).max(0.5);
+                            paint_quad_solid(window, px_x, center - a, 1.5, a * 2.0, if sel { FG } else { MUTED }, if sel { 0.8 } else { 0.55 }, BORDER, 0.0);
+                        }
+                        px_x += step_px;
+                    }
+                }
+            }
+            ClipKind::Instrument { notes } => {
+                let inner_y = y + pad + 10.0;
+                let avail = ch - 14.0 - pad * 2.0;
+                for n in notes {
+                    let nx0 = x0 + (n.start as f32 / c.dur.max(1) as f32) * (x1 - x0);
+                    let nx1 = x0 + ((n.start + n.len) as f32 / c.dur.max(1) as f32) * (x1 - x0);
+                    if nx1 < ox || nx0 > ox + w {
+                        continue;
+                    }
+                    let row = ((n.pitch % 12) as f32 / 12.0).clamp(0.0, 1.0);
+                    let ny = inner_y + (1.0 - row) * (avail - 3.0).max(0.0);
+                    paint_quad_solid(window, nx0.max(x0 + 2.0), ny, (nx1 - nx0).max(1.5), 3.0, if sel { FG } else { ACCENT }, 0.95, ACCENT, 0.0);
+                }
+            }
+        }
+        if c.is_reversed() {
+            // small rev marker at the top right inside the clip
+            paint_quad_solid(window, (x1 - 26.0).max(x0 + 2.0), y + 2.0, 24.0, 2.0, FG, 0.7, FG, 0.0);
+        }
+    }
+
+    // drag handles on selected clip
+    if let Some(cid) = snap.selected {
+        if let Some(c) = snap.project.clip(cid) {
+            let Some(lane) = snap.project.tracks.iter().position(|t| t.id == c.track) else { return };
+            let x0 = ox + fx(c.start);
+            let x1 = ox + fx(c.end());
+            let y = oy + RULER_H + lane as f32 * TRACK_H + 7.0;
+            let ch = TRACK_H - 14.0;
+            paint_quad_solid(window, x0, y, 3.0, ch, ACCENT, 0.95, ACCENT, 0.0);
+            paint_quad_solid(window, x1 - 3.0, y, 3.0, ch, ACCENT, 0.95, ACCENT, 0.0);
+        }
+    }
+
+    // playhead
+    let phx = ox + fx(snap.playhead);
+    if phx >= ox && phx <= ox + w {
+        let color = if snap.state == ST_RECORDING { RED } else { FG };
+        paint_quad_solid(window, phx, oy, 1.0, h, color, 0.95, color, 0.0);
+        paint_quad_solid(window, phx - 3.0, oy, 7.0, 4.0, color, 1.0, color, 0.0);
+    }
+    let _ = f_from_x;
+}

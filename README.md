@@ -1,0 +1,70 @@
+# Reckoner DAW
+
+Native Rust + GPUI demo DAW for Reckoner. Mouse only; no keybinds.
+
+## Run
+
+```sh
+cd ~/Projects/daw
+./reckoner-daw.sh              # builds release on first run, then launches
+./install-daw.sh               # build + add "Reckoner DAW" to the app launcher
+```
+
+First build is large (GPUI/wgpu); subsequent builds take seconds. Needs Rust stable,
+Wayland or X11, Vulkan loader, PipeWire/ALSA headers (`cpal` with native PipeWire
+backend, falls back to ALSA).
+
+## What works
+
+- **Tracks:** audio and instrument tracks (start with one of each); add/remove,
+  arm (one armed track at a time), mute, gain, master gain. Click a header or clip
+  to make it active.
+- **Transport:** record, play/pause, stop. Click the ruler to place the playhead.
+- **Timeline:** select clips; drag to move in time or between same-kind tracks;
+  drag clip edges to shorten; split at playhead; cut / copy / paste at playhead;
+  delete; reverse (audio clips only); undo / redo. Mouse wheel scrolls horizontally;
+  zoom and scroll buttons live in the toolbar. Structural edits are disabled while
+  playing or recording; sliders and mute/gain still apply live.
+- **Recording:** arm an audio track and Record captures the default input (48 kHz
+  mono) from the playhead; arm an instrument track and Record captures mouse-piano
+  notes. Existing tracks keep playing for overdubs. Recording overwrites the span
+  it covers by splitting existing clips around the new take. Input monitoring (`mon`
+  on an audio row) is off by default — use headphones.
+- **Instruments:** six pure-Rust synth voices — keys, violin, harmonium, synth, pads,
+  glitch. Two-octave mouse piano at the bottom; octave buttons; 2–3 sliders each.
+- **Effects:** fixed per-track chain `instrument/input → distortion → reverb → gain`.
+  Both are custom DSP with bypass. Distortion: drive, tone, mix, level. Reverb: decay,
+  damping, mix. Glitch/crush lives inside the glitch voice, not a track effect.
+- **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
+  and trim account for reversed playback order; playback and export both honour it.
+- **Export:** offline mixdown to 16-bit stereo 48 kHz WAV in `~/Music/` (or `$HOME`),
+  including gains, mutes, reverse, instruments, effects and reverb tail. Path is shown
+  in the bottom status bar.
+- **Autosave:** one project under `${XDG_DATA_HOME:-~/.local/share}/reckoner-daw/`;
+  restored on next launch.
+
+## Shortcuts / limits (v1 demo)
+
+- Editing handles only shorten clips (no un-trim); single-clip selection/clipboard.
+- Browser-free, but no VST/plugin hosting, automation, tempo/grid/metronome, loops,
+  multi-track input, hardware MIDI, device picker, or latency calibration.
+- Input latency is not compensated; recorded audio can sit slightly late. Violin is a
+  synthesized bowed-string approximation, not a sampled instrument.
+- Reckoner OS packaging (Chromium/Python not needed anymore; Rust toolchain + build
+  deps would be) is not wired into `install.sh` yet.
+
+## Design notes
+
+- `src/model.rs` — tracks, clips, notes, edit rules (unit-tested; reversed split/trim).
+- `src/dsp.rs` — custom distortion, comb/all-pass reverb, six instruments.
+- `src/audio.rs` — cpal output/input, playback plans, live preview, recording engine.
+- `src/export.rs` — offline mixdown + WAV writer.
+- `src/storage.rs` — atomic JSON/raw-f32 autosave.
+- `src/ui.rs` — GPUI view, custom-painted timeline/sliders, Reckoner Gruvbox styling.
+- Palette and chrome mirror `quickshell/Gruvbox.qml` and `SidePanelWindow.qml`.
+
+## Verify
+
+```sh
+cd ~/Projects/daw && cargo test --release    # 13 headless tests: edits, DSP, engine, export, storage
+```
