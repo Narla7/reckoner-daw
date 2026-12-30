@@ -60,6 +60,99 @@ impl InstrumentKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScaleKind {
+    #[default]
+    Major,
+    Minor,
+    Pentatonic,
+}
+
+impl ScaleKind {
+    pub const ALL: [ScaleKind; 3] = [Self::Major, Self::Minor, Self::Pentatonic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Major => "major",
+            Self::Minor => "minor",
+            Self::Pentatonic => "pentatonic",
+        }
+    }
+
+    /// Semitones above the root, one octave of the scale.
+    pub fn intervals(self) -> &'static [i32] {
+        match self {
+            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Self::Minor => &[0, 2, 3, 5, 7, 8, 10],
+            Self::Pentatonic => &[0, 2, 4, 7, 9],
+        }
+    }
+
+    /// Letter-name steps above the root, used to spell scale notes correctly.
+    pub fn letter_steps(self) -> &'static [usize] {
+        match self {
+            Self::Major | Self::Minor => &[0, 1, 2, 3, 4, 5, 6],
+            Self::Pentatonic => &[0, 1, 2, 4, 5],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KeyboardMode {
+    #[default]
+    Piano,
+    Smart,
+}
+
+impl KeyboardMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Piano => "piano",
+            Self::Smart => "smart keys",
+        }
+    }
+}
+
+/// Flat-preferring chromatic root names: C Db D Eb E F Gb G Ab A Bb B.
+pub const ROOT_NAMES: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+const ROOT_LETTERS: [usize; 12] = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
+const LETTER_NAMES: [&str; 7] = ["C", "D", "E", "F", "G", "A", "B"];
+const NATURAL_PCS: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+
+/// Spell a scale degree (0-based, wraps by scale length) from the root.
+pub fn scale_note_label(root: u8, scale: ScaleKind, degree: usize) -> String {
+    let steps = scale.letter_steps();
+    let intervals = scale.intervals();
+    let degree = degree % steps.len();
+    let letter = (ROOT_LETTERS[(root % 12) as usize] + steps[degree]) % 7;
+    let target = (root as i32 + intervals[degree]).rem_euclid(12);
+    let diff = (target - NATURAL_PCS[letter] + 6).rem_euclid(12) - 6;
+    let mut name = LETTER_NAMES[letter].to_string();
+    if diff > 0 {
+        name.push_str(&"#".repeat(diff as usize));
+    } else if diff < 0 {
+        name.push_str(&"b".repeat((-diff) as usize));
+    }
+    name
+}
+
+/// The 12 notes for smart keys, starting on the selected root in the given
+/// C-based octave (48 = C3) and walking the scale across octaves.
+pub fn smart_pitches(base_c: i32, root: u8, scale: ScaleKind) -> [u8; 12] {
+    let intervals = scale.intervals();
+    let n = intervals.len();
+    std::array::from_fn(|i| {
+        let v = base_c + (root % 12) as i32 + (i / n) as i32 * 12 + intervals[i % n];
+        v.clamp(0, 127) as u8
+    })
+}
+
+/// 12 note labels (with octave repetition) matching [`smart_pitches`].
+pub fn smart_labels(root: u8, scale: ScaleKind) -> [String; 12] {
+    let n = scale.intervals().len();
+    std::array::from_fn(|i| scale_note_label(root, scale, i % n))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DistortionSettings {
     pub bypass: bool,
@@ -193,6 +286,12 @@ pub struct Project {
     pub master_gain: f32,
     pub armed: Option<TrackId>,
     pub active: Option<TrackId>,
+    #[serde(default)]
+    pub scale_root: u8,
+    #[serde(default)]
+    pub scale: ScaleKind,
+    #[serde(default)]
+    pub keyboard_mode: KeyboardMode,
 }
 
 impl Default for Project {
@@ -204,6 +303,9 @@ impl Default for Project {
             master_gain: 0.8,
             armed: None,
             active: None,
+            scale_root: 0,
+            scale: ScaleKind::Major,
+            keyboard_mode: KeyboardMode::Piano,
         };
         let audio = p.add_track(TrackKind::Audio);
         let keys = p.add_track(TrackKind::Instrument(InstrumentKind::Keys));
@@ -637,5 +739,33 @@ mod tests {
         let mut cs: Vec<_> = p.track_clips(t).map(|c| (c.start, c.end())).collect();
         cs.sort();
         assert_eq!(cs, vec![(0, 200), (200, 500), (500, 1000)]);
+    }
+
+    #[test]
+    fn smart_keys_follow_root_scale_and_spell_notes() {
+        let c_major = smart_pitches(48, 0, ScaleKind::Major);
+        assert_eq!(
+            c_major,
+            [48, 50, 52, 53, 55, 57, 59, 60, 62, 64, 65, 67]
+        );
+        let names = |root, scale| smart_labels(root, scale).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            names(0, ScaleKind::Major).join(" "),
+            "C D E F G A B C D E F G"
+        );
+        // G major starts on G: G A B C D E F# ...
+        let g_major = smart_pitches(48, 7, ScaleKind::Major);
+        assert_eq!(g_major[..8], [55, 57, 59, 60, 62, 64, 66, 67]);
+        assert_eq!(names(7, ScaleKind::Major)[..8].join(" "), "G A B C D E F# G");
+        // C minor uses the right black-key spellings.
+        let c_minor = smart_pitches(48, 0, ScaleKind::Minor);
+        assert_eq!(c_minor[..8], [48, 50, 51, 53, 55, 56, 58, 60]);
+        assert_eq!(names(0, ScaleKind::Minor)[..8].join(" "), "C D Eb F G Ab Bb C");
+        // F major spells Bb, not A#.
+        assert_eq!(names(5, ScaleKind::Major)[..8].join(" "), "F G A Bb C D E F");
+        // Pentatonic = major pentatonic (1 2 3 5 6): C D E G A.
+        let c_pent = smart_pitches(48, 0, ScaleKind::Pentatonic);
+        assert_eq!(c_pent, [48, 50, 52, 55, 57, 60, 62, 64, 67, 69, 72, 74]);
+        assert_eq!(names(0, ScaleKind::Pentatonic)[..8].join(" "), "C D E G A C D E");
     }
 }

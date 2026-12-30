@@ -4,16 +4,17 @@ use crate::audio::{
 };
 use crate::export;
 use crate::model::{
-    Clip, ClipKind, InstrumentKind, Note, Project, SR, Track, TrackId, TrackKind,
+    Clip, ClipKind, InstrumentKind, KeyboardMode, Project, ROOT_NAMES, SR, ScaleKind, Track,
+    TrackId, TrackKind, smart_labels, smart_pitches,
 };
 use crate::storage;
 use gpui::{
-    App, BorderStyle, Bounds, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
-    Window, canvas, div, point, prelude::*, px, rgb, size,
+    BorderStyle, Bounds, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, SharedString, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -36,9 +37,22 @@ const INSPECT_W: f32 = 314.0;
 const HANDLE_W: f32 = 7.0;
 const MIN_CLIP_FRAMES: u64 = (SR as u64) / 20; // 50 ms
 const PEAK_BUCKET: usize = 512;
-const WHITE_W: f32 = 50.0;
-const KEY_H: f32 = 106.0;
+const WHITE_W: f32 = 62.0; // regular piano: 14 white keys = 868px
+const SMART_W: f32 = 72.0; // smart keys: 12 white keys = 864px
+const KEY_H: f32 = 96.0;
+const KEYBOARD_H: f32 = 176.0;
 const FONT: &str = "JetBrains Mono";
+
+/// Physical keys (and their shifted punctuation variants) for smart keys.
+const SMART_KEYS: [&str; 12] = ["a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "\\"];
+const SMART_KEYS_SHIFTED: [&str; 12] = ["a", "s", "d", "f", "g", "h", "j", "k", "l", ":", "\"", "|"];
+
+fn smart_key_index(key: &str) -> Option<usize> {
+    SMART_KEYS
+        .iter()
+        .position(|k| *k == key)
+        .or_else(|| SMART_KEYS_SHIFTED.iter().position(|k| *k == key))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SliderTarget {
@@ -86,7 +100,9 @@ pub struct DawApp {
     zoom: f32,
     view_start: f64,
     piano_octave: i32,
-    held_note: Option<u8>,
+    mouse_note: Option<u8>,
+    key_notes: HashMap<String, u8>,
+    focus_handle: FocusHandle,
     status: String,
     undo: Vec<Project>,
     redo: Vec<Project>,
@@ -101,10 +117,12 @@ pub struct DawApp {
 }
 
 impl DawApp {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut project = storage::load_project().unwrap_or_default();
         normalize_project(&mut project);
         let takes = storage::load_takes(&project);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let mut app = Self {
             project,
             takes,
@@ -114,7 +132,9 @@ impl DawApp {
             zoom: 92.0,
             view_start: 0.0,
             piano_octave: 48,
-            held_note: None,
+            mouse_note: None,
+            key_notes: HashMap::new(),
+            focus_handle,
             status: String::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -306,11 +326,26 @@ impl DawApp {
         );
     }
 
-    fn release_held(&mut self) {
-        if let Some(pitch) = self.held_note.take() {
-            if let Some(audio) = self.audio.as_ref() {
-                audio.send(EngineCommand::NoteOff { pitch });
-            }
+    fn held_pitches(&self) -> HashSet<u8> {
+        let mut set: HashSet<u8> = self.key_notes.values().copied().collect();
+        if let Some(p) = self.mouse_note {
+            set.insert(p);
+        }
+        set
+    }
+
+    fn stop_pitch(&self, pitch: u8) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.send(EngineCommand::NoteOff { pitch });
+        }
+    }
+
+    fn release_all_notes(&mut self) {
+        let pitches = self.held_pitches();
+        self.mouse_note = None;
+        self.key_notes.clear();
+        for pitch in pitches {
+            self.stop_pitch(pitch);
         }
     }
 
@@ -340,7 +375,7 @@ impl DawApp {
             return;
         }
         if self.project.track(id).is_some() && self.project.active != Some(id) {
-            self.held_note = None;
+            self.release_all_notes();
             self.project.active = Some(id);
             self.push_active();
         }
@@ -390,6 +425,7 @@ impl DawApp {
             self.set_status("stop the transport before adding tracks");
             return;
         }
+        self.release_all_notes();
         self.snapshot();
         self.project.add_track(kind);
         self.selected = None;
@@ -411,10 +447,8 @@ impl DawApp {
                 self.selected = None;
             }
         }
+        self.release_all_notes();
         self.project.delete_track(id);
-        if self.held_note.is_some() {
-            self.release_held();
-        }
         self.push_active();
         self.save();
         self.set_status("track removed");
@@ -425,6 +459,7 @@ impl DawApp {
             self.set_status("stop the transport before changing instrument");
             return;
         }
+        self.release_all_notes();
         self.snapshot();
         if let Some(t) = self.project.track_mut(id) {
             t.kind = TrackKind::Instrument(kind);
@@ -440,7 +475,7 @@ impl DawApp {
         let st = self.engine_state();
         match st {
             ST_PLAYING => {
-                self.release_held();
+                self.release_all_notes();
                 if let Some(a) = self.audio.as_ref() {
                     a.send(EngineCommand::Pause);
                 }
@@ -459,7 +494,7 @@ impl DawApp {
 
     fn stop(&mut self) {
         self.drag = None;
-        self.release_held();
+        self.release_all_notes();
         if let Some(a) = self.audio.as_ref() {
             a.send(EngineCommand::Stop);
         }
@@ -469,7 +504,7 @@ impl DawApp {
     fn record_toggle(&mut self) {
         let st = self.engine_state();
         if st == ST_RECORDING {
-            self.release_held();
+            self.release_all_notes();
             if let Some(a) = self.audio.as_ref() {
                 a.send(EngineCommand::Stop);
             }
@@ -516,30 +551,211 @@ impl DawApp {
         }
     }
 
-    fn note_on(&mut self, pitch: u8) {
-        let Some(active) = self.project.active_track() else { return };
+    /// Send a note-on to the active instrument. Returns false (with a status
+    /// hint) when there is no instrument track or no audio device.
+    fn pitch_on(&mut self, pitch: u8) -> bool {
+        let Some(active) = self.project.active_track() else { return false };
         if active.instrument().is_none() {
-            self.set_status("select an instrument track to play the piano");
-            return;
+            self.set_status("select an instrument track to play the keyboard");
+            return false;
         }
-        let Some(audio) = self.audio.as_ref() else { return };
-        if self.held_note == Some(pitch) {
-            return;
-        }
-        if let Some(old) = self.held_note.take() {
-            audio.send(EngineCommand::NoteOff { pitch: old });
-        }
-        self.held_note = Some(pitch);
+        let Some(audio) = self.audio.as_ref() else { return false };
         audio.send(EngineCommand::NoteOn { pitch });
+        true
+    }
+
+    fn note_on(&mut self, pitch: u8) {
+        if self.held_pitches().contains(&pitch) || !self.pitch_on(pitch) {
+            return;
+        }
+        if let Some(old) = self.mouse_note.replace(pitch) {
+            self.stop_pitch(old);
+        }
     }
 
     fn note_off(&mut self, pitch: u8) {
-        if self.held_note != Some(pitch) {
+        if self.mouse_note != Some(pitch) {
             return;
         }
-        self.held_note = None;
-        if let Some(audio) = self.audio.as_ref() {
-            audio.send(EngineCommand::NoteOff { pitch });
+        self.mouse_note = None;
+        if !self.key_notes.values().any(|p| *p == pitch) {
+            self.stop_pitch(pitch);
+        }
+    }
+
+    fn key_note_on(&mut self, key: &str, pitch: u8) {
+        if self.key_notes.contains_key(key) || self.held_pitches().contains(&pitch) {
+            return;
+        }
+        if self.pitch_on(pitch) {
+            self.key_notes.insert(key.to_string(), pitch);
+        }
+    }
+
+    fn key_note_off(&mut self, key: &str) {
+        let Some(pitch) = self.key_notes.remove(key) else { return };
+        if self.mouse_note != Some(pitch) && !self.key_notes.values().any(|p| *p == pitch) {
+            self.stop_pitch(pitch);
+        }
+    }
+
+    // -------------------------------------------------------- keyboard modes
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardMode) {
+        if self.project.keyboard_mode == mode {
+            return;
+        }
+        self.release_all_notes();
+        self.project.keyboard_mode = mode;
+        self.save();
+        self.set_status(match mode {
+            KeyboardMode::Piano => "keyboard mode: piano — has black and white keys",
+            KeyboardMode::Smart => {
+                "keyboard mode: smart keys — press a s d f g h j k l ; ' \\ · shift+s splits"
+            }
+        });
+    }
+
+    fn change_scale_root(&mut self, delta: i32) {
+        self.release_all_notes();
+        let root = (self.project.scale_root as i32 + delta).rem_euclid(12) as u8;
+        self.project.scale_root = root;
+        self.save();
+        self.set_status(format!(
+            "scale: {} {}",
+            ROOT_NAMES[root as usize],
+            self.project.scale.label()
+        ));
+    }
+
+    fn set_scale(&mut self, scale: ScaleKind) {
+        if self.project.scale == scale {
+            return;
+        }
+        self.release_all_notes();
+        self.project.scale = scale;
+        self.save();
+        self.set_status(format!(
+            "scale: {} {}",
+            ROOT_NAMES[(self.project.scale_root % 12) as usize],
+            scale.label()
+        ));
+    }
+
+    fn change_octave(&mut self, delta: i32) {
+        self.release_all_notes();
+        self.piano_octave = (self.piano_octave + delta).clamp(24, 84);
+        self.set_status(format!("octave {}", octave_from(self.piano_octave)));
+    }
+
+    fn seek_by_secs(&mut self, secs: f64) {
+        let target = self.playhead as f64 + secs * SR as f64;
+        self.seek(target.max(0.0).round() as u64);
+    }
+
+    fn select_adjacent_track(&mut self, delta: i32) {
+        if self.project.tracks.is_empty() {
+            return;
+        }
+        let cur = self
+            .project
+            .active_track_id()
+            .and_then(|id| self.project.tracks.iter().position(|t| t.id == id))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, self.project.tracks.len() as i32 - 1);
+        let id = self.project.tracks[next as usize].id;
+        self.select_track(id);
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+
+        if mods.control {
+            if ev.is_held {
+                return;
+            }
+            match (key, mods.shift) {
+                ("n", false) => {
+                    let before = self.project.tracks.len();
+                    self.add_track(TrackKind::Instrument(InstrumentKind::Keys));
+                    if self.project.tracks.len() > before {
+                        self.set_status("new instrument track · keys");
+                    }
+                }
+                ("n", true) => {
+                    let before = self.project.tracks.len();
+                    self.add_track(TrackKind::Audio);
+                    if self.project.tracks.len() > before {
+                        self.set_status("new audio track");
+                    }
+                }
+                ("c", _) => self.copy(),
+                ("v", _) => self.paste(),
+                ("x", _) => self.cut(),
+                ("z", false) => self.undo(),
+                ("z", true) | ("y", _) => self.redo(),
+                ("s", _) => {
+                    self.save();
+                    if !self.status.starts_with("autosave failed") {
+                        self.set_status("saved project");
+                    }
+                }
+                ("e", _) => self.export(),
+                _ => {}
+            }
+            return;
+        }
+        if mods.alt || mods.platform || ev.is_held {
+            return;
+        }
+
+        // Smart keys: the home-row characters play the current scale. S is the
+        // second scale note here, so split stays available on Shift+S.
+        if self.project.keyboard_mode == KeyboardMode::Smart && !mods.shift {
+            if let Some(idx) = smart_key_index(key) {
+                let pitches = smart_pitches(
+                    self.piano_octave,
+                    self.project.scale_root,
+                    self.project.scale,
+                );
+                self.key_note_on(SMART_KEYS[idx], pitches[idx]);
+                return;
+            }
+        }
+
+        match key {
+            "space" => self.play_pause(),
+            "r" => self.record_toggle(),
+            "s" => self.split(),
+            "delete" | "backspace" => self.delete(),
+            "left" => self.seek_by_secs(if mods.shift { -4.0 } else { -1.0 }),
+            "right" => self.seek_by_secs(if mods.shift { 4.0 } else { 1.0 }),
+            "up" => self.select_adjacent_track(-1),
+            "down" => self.select_adjacent_track(1),
+            "home" => self.seek(0),
+            "end" => {
+                let end = self.project.end_frame();
+                self.seek(end);
+            }
+            "m" => {
+                if let Some(id) = self.project.active_track_id() {
+                    self.toggle_mute(id);
+                }
+            }
+            "=" | "+" => self.zoom_by(1.25),
+            "-" | "_" => self.zoom_by(0.8),
+            _ => {}
+        }
+    }
+
+    fn on_key_up(&mut self, ev: &KeyUpEvent) {
+        if self.project.keyboard_mode != KeyboardMode::Smart {
+            return;
+        }
+        if let Some(idx) = smart_key_index(&ev.keystroke.key) {
+            self.key_note_off(SMART_KEYS[idx]);
         }
     }
 
@@ -990,6 +1206,7 @@ fn normalize_project(p: &mut Project) {
     if p.armed.map(|id| p.track(id).is_none()).unwrap_or(false) {
         p.armed = None;
     }
+    p.scale_root %= 12;
 }
 
 fn same_clip_kind(a: &ClipKind, b: &ClipKind) -> bool {
@@ -1201,8 +1418,13 @@ impl Render for DawApp {
         let sel_is_audio = self.selected_clip().map(|c| c.is_audio()).unwrap_or(false);
         let time_txt = fmt_time(playhead);
         let kb_enabled = self.can_play_keyboard() && self.audio.is_some();
-        let held = self.held_note;
+        let held = self.held_pitches();
         let octave = self.piano_octave;
+        let keyboard_mode = self.project.keyboard_mode;
+        let scale_root = (self.project.scale_root % 12) as u8;
+        let scale = self.project.scale;
+        let smart_pitch_list = smart_pitches(octave, scale_root, scale);
+        let smart_label_list = smart_labels(scale_root, scale);
 
         // ---- top row: title + transport + master + export
         let mut top = div()
@@ -1567,7 +1789,7 @@ impl Render for DawApp {
 
         // ---- timeline canvas
         let snap = self.snap_timeline();
-        let tl_h = (vp_h - 42.0 - 34.0 - (KEY_H + 12.0) - 20.0)
+        let tl_h = (vp_h - 42.0 - 34.0 - KEYBOARD_H - 20.0)
             .max(RULER_H + tracks.len() as f32 * TRACK_H)
             .max(300.0);
         let origin_cell = self.tl_origin.clone();
@@ -1867,154 +2089,290 @@ impl Render for DawApp {
             .child(timeline)
             .child(inspector);
 
-        // ---- bottom piano
+        // ---- bottom keyboard: regular piano or scale-only smart keys
+        let mut white_specs: Vec<(u8, String, String, f32, f32)> = Vec::new();
+        let mut black_specs: Vec<(u8, String, f32)> = Vec::new();
+        let kb_width: f32;
+        if keyboard_mode == KeyboardMode::Piano {
+            let white_offsets = [0i32, 2, 4, 5, 7, 9, 11];
+            let black_pos = [(0usize, 1i32), (1, 3), (3, 6), (4, 8), (5, 10)];
+            for o in 0..2i32 {
+                for (wi, off) in white_offsets.iter().enumerate() {
+                    let midi = (octave + o * 12 + *off) as u8;
+                    white_specs.push((
+                        midi,
+                        note_name(midi).to_string(),
+                        String::new(),
+                        (o as usize * 7 + wi) as f32 * WHITE_W,
+                        WHITE_W - 1.0,
+                    ));
+                }
+                for (wi, sem) in black_pos.iter().copied() {
+                    let midi = (octave + o * 12 + sem) as u8;
+                    black_specs.push((
+                        midi,
+                        note_name(midi).to_string(),
+                        (o as usize * 7 + wi + 1) as f32 * WHITE_W - 18.0,
+                    ));
+                }
+            }
+            kb_width = 14.0 * WHITE_W - 1.0;
+        } else {
+            for i in 0..12 {
+                white_specs.push((
+                    smart_pitch_list[i],
+                    smart_label_list[i].clone(),
+                    SMART_KEYS[i].to_string(),
+                    i as f32 * SMART_W,
+                    SMART_W - 1.0,
+                ));
+            }
+            kb_width = 12.0 * SMART_W - 1.0;
+        }
+
         let mut white_keys: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
         let mut black_keys: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
-        let white_offsets = [0i32, 2, 4, 5, 7, 9, 11];
-        let black_pos = [(0usize, 1i32), (1, 3), (3, 6), (4, 8), (5, 10)];
-        for o in 0..2i32 {
-            for (wi, off) in white_offsets.iter().enumerate() {
-                let midi = (octave + o * 12 + *off) as u8;
-                let is_held = held == Some(midi);
-                let label = note_name(midi);
-                let key_enabled = kb_enabled;
-                let mut key = div()
-                    .id(("white", midi as usize))
-                    .absolute()
-                    .left(px((o as usize * 7 + wi) as f32 * WHITE_W))
-                    .top(px(0.0))
-                    .w(px(WHITE_W - 1.0))
-                    .h(px(KEY_H))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(if is_held { ACCENT } else { FG }))
-                    .text_size(px(9.0))
-                    .text_color(rgb(if is_held { BG } else { MUTED }))
-                    .flex()
-                    .items_end()
-                    .justify_center()
-                    .pb(px(4.0))
-                    .child(label);
-                if key_enabled {
-                    key = key.cursor_pointer().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
-                            this.note_on(midi);
-                            cx.notify();
-                        }),
-                    ).on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
-                            this.note_off(midi);
-                            cx.notify();
-                        }),
-                    ).on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
-                            this.note_off(midi);
-                            cx.notify();
-                        }),
-                    );
-                }
-                white_keys.push(key);
+        for (midi, note_label, hint, left, width) in white_specs {
+            let is_held = held.contains(&midi);
+            let key_enabled = kb_enabled;
+            let is_smart = !hint.is_empty();
+            let mut key = div()
+                .id(("white", midi as usize))
+                .absolute()
+                .left(px(left))
+                .top(px(0.0))
+                .w(px(width))
+                .h(px(KEY_H))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(if is_held { ACCENT } else { FG }))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_between()
+                .py(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if is_held { BG } else if is_smart { ROW } else { BG }))
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .text_size(px(if is_smart { 12.5 } else { 9.0 }))
+                        .font_weight(if is_smart { FontWeight::BOLD } else { FontWeight::NORMAL })
+                        .text_color(rgb(if is_held { BG } else if is_smart { ROW } else { MUTED }))
+                        .child(note_label),
+                );
+            if key_enabled {
+                key = key.cursor_pointer().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                        this.note_on(midi);
+                        cx.notify();
+                    }),
+                ).on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                        this.note_off(midi);
+                        cx.notify();
+                    }),
+                ).on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                        this.note_off(midi);
+                        cx.notify();
+                    }),
+                );
             }
-            for (wi, sem) in black_pos.iter().copied() {
-                let midi = (octave + o * 12 + sem) as u8;
-                let is_held = held == Some(midi);
-                let key_enabled = kb_enabled;
-                let mut key = div()
-                    .id(("black", midi as usize))
-                    .occlude()
-                    .absolute()
-                    .left(px((o as usize * 7 + wi + 1) as f32 * WHITE_W - 14.5))
-                    .top(px(0.0))
-                    .w(px(29.0))
-                    .h(px(62.0))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(if is_held { ACCENT } else { ROW }))
-                    .text_size(px(8.0))
-                    .text_color(rgb(if is_held { FG } else { MUTED }))
-                    .flex()
-                    .items_end()
-                    .justify_center()
-                    .pb(px(4.0))
-                    .child(note_name(midi));
-                if key_enabled {
-                    key = key.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
-                            this.note_on(midi);
-                            cx.notify();
-                        }),
-                    ).on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
-                            this.note_off(midi);
-                            cx.notify();
-                        }),
-                    ).on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
-                            this.note_off(midi);
-                            cx.notify();
-                        }),
-                    );
-                }
-                black_keys.push(key);
-            }
+            white_keys.push(key);
         }
-        let kb_width = 14.0 * WHITE_W;
+        for (midi, label, left) in black_specs {
+            let is_held = held.contains(&midi);
+            let key_enabled = kb_enabled;
+            let mut key = div()
+                .id(("black", midi as usize))
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(0.0))
+                .w(px(36.0))
+                .h(px(58.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(if is_held { ACCENT } else { ROW }))
+                .text_size(px(8.0))
+                .text_color(rgb(if is_held { FG } else { MUTED }))
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(px(4.0))
+                .child(label);
+            if key_enabled {
+                key = key.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
+                        this.note_on(midi);
+                        cx.notify();
+                    }),
+                ).on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                        this.note_off(midi);
+                        cx.notify();
+                    }),
+                ).on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev: &MouseUpEvent, _window, cx| {
+                        this.note_off(midi);
+                        cx.notify();
+                    }),
+                );
+            }
+            black_keys.push(key);
+        }
+
+        let instrument_txt = match self.project.active_track() {
+            Some(t) => format!(
+                "{} · {}",
+                t.name,
+                match &t.kind {
+                    TrackKind::Audio => "no instrument".to_string(),
+                    TrackKind::Instrument(k) => k.label().to_string(),
+                }
+            ),
+            None => "no track".to_string(),
+        };
+        let hint_plain = if keyboard_mode == KeyboardMode::Smart {
+            "a s d f g h j k l ; ' \\ = scale notes · shift+s split · space play/pause · r record · del delete · left/right seek · up/down track · m mute · = - zoom"
+        } else {
+            "s split · space play/pause · r record · del delete · left/right seek · up/down track · m mute · = - zoom · home/end"
+        };
+        let hint_ctrl = "ctrl+n new instrument · ctrl+shift+n new audio track · ctrl+c / ctrl+x / ctrl+v copy / cut / paste · ctrl+z undo · ctrl+shift+z redo · ctrl+s save · ctrl+e export";
+
         let keyboard = div()
-            .h(px(KEY_H + 12.0))
+            .h(px(KEYBOARD_H))
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(8.0))
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
+            .flex_col()
+            .gap(px(5.0))
             .bg(rgb(BG))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .overflow_hidden()
             .child(
                 div()
-                    .w(px(128.0))
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
+                    .h(px(22.0))
                     .gap(px(5.0))
                     .child(section_title("keyboard"))
+                    .child(button(
+                        ("b", 42),
+                        "piano",
+                        keyboard_mode == KeyboardMode::Piano,
+                        true,
+                        cx,
+                        |app, _cx| app.set_keyboard_mode(KeyboardMode::Piano),
+                    ))
+                    .child(button(
+                        ("b", 43),
+                        "smart keys",
+                        keyboard_mode == KeyboardMode::Smart,
+                        true,
+                        cx,
+                        |app, _cx| app.set_keyboard_mode(KeyboardMode::Smart),
+                    ))
                     .child(
                         div()
+                            .ml(px(4.0))
                             .text_size(px(9.5))
                             .text_color(rgb(if kb_enabled { FG } else { MUTED }))
-                            .child(match self.project.active_track() {
-                                Some(t) => format!("{} · {}", t.name, match &t.kind {
-                                    TrackKind::Audio => "no instrument".to_string(),
-                                    TrackKind::Instrument(k) => k.label().to_string(),
-                                }),
-                                None => "no track".to_string(),
-                            }),
+                            .child(instrument_txt),
                     )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(MUTED))
+                            .child("key"),
+                    )
+                    .child(button(("b", 44), "key -", false, true, cx, |app, _cx| {
+                        app.change_scale_root(-1)
+                    }))
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .gap(px(5.0))
-                            .child(button(("b", 40), "oct -", false, true, cx, |app, _cx| {
-                                app.piano_octave = (app.piano_octave - 12).max(24);
-                                app.set_status(format!("octave {}", octave_from(app.piano_octave)));
-                            }))
-                            .child(button(("b", 41), "oct +", false, true, cx, |app, _cx| {
-                                app.piano_octave = (app.piano_octave + 12).min(84);
-                                app.set_status(format!("octave {}", octave_from(app.piano_octave)));
-                            })),
+                            .justify_center()
+                            .w(px(24.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(FG))
+                            .child(ROOT_NAMES[scale_root as usize]),
                     )
+                    .child(button(("b", 45), "key +", false, true, cx, |app, _cx| {
+                        app.change_scale_root(1)
+                    }))
+                    .child(button(
+                        ("b", 46),
+                        "major",
+                        scale == ScaleKind::Major,
+                        true,
+                        cx,
+                        |app, _cx| app.set_scale(ScaleKind::Major),
+                    ))
+                    .child(button(
+                        ("b", 47),
+                        "minor",
+                        scale == ScaleKind::Minor,
+                        true,
+                        cx,
+                        |app, _cx| app.set_scale(ScaleKind::Minor),
+                    ))
+                    .child(button(
+                        ("b", 48),
+                        "pentatonic",
+                        scale == ScaleKind::Pentatonic,
+                        true,
+                        cx,
+                        |app, _cx| app.set_scale(ScaleKind::Pentatonic),
+                    ))
+                    .child(div().w(px(6.0)))
+                    .child(button(("b", 49), "oct -", false, true, cx, |app, _cx| {
+                        app.change_octave(-12)
+                    }))
+                    .child(button(("b", 50), "oct +", false, true, cx, |app, _cx| {
+                        app.change_octave(12)
+                    }))
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(px(9.0))
                             .text_color(rgb(MUTED))
-                            .child("hold mouse to play · mouse edits only"),
+                            .child(octave_from(octave)),
                     ),
+            )
+            .child(
+                div()
+                    .h(px(12.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(px(9.0))
+                    .text_color(rgb(MUTED))
+                    .child(hint_plain),
+            )
+            .child(
+                div()
+                    .h(px(12.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(px(9.0))
+                    .text_color(rgb(MUTED))
+                    .child(hint_ctrl),
             )
             .child(
                 div()
@@ -2039,7 +2397,7 @@ impl Render for DawApp {
             .text_size(px(9.5))
             .text_color(rgb(MUTED))
             .child(if self.status.is_empty() {
-                "mouse only · no keybinds".to_string()
+                "keyboard + mouse ready · shortcuts above the keys".to_string()
             } else {
                 self.status.clone()
             })
@@ -2052,6 +2410,22 @@ impl Render for DawApp {
             ));
 
         div()
+            .id("daw-root")
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                this.on_key_down(ev);
+                cx.notify();
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _window, cx| {
+                this.on_key_up(ev);
+                cx.notify();
+            }))
             .size_full()
             .flex()
             .flex_col()

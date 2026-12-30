@@ -23,7 +23,7 @@ fn main() {
                 app_owns_titlebar_drag: false,
                 ..Default::default()
             },
-            |_window, cx| cx.new(DawApp::new),
+            |window, cx| cx.new(|cx| DawApp::new(window, cx)),
         )
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();

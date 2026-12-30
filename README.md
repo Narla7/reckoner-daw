@@ -1,6 +1,6 @@
 # Reckoner DAW
 
-Native Rust + GPUI demo DAW for Reckoner. Mouse only; no keybinds.
+Native Rust + GPUI demo DAW for Reckoner. Mouse + keyboard friendly.
 
 ## Run
 
@@ -31,7 +31,15 @@ backend, falls back to ALSA).
   it covers by splitting existing clips around the new take. Input monitoring (`mon`
   on an audio row) is off by default — use headphones.
 - **Instruments:** six pure-Rust synth voices — keys, violin, harmonium, synth, pads,
-  glitch. Two-octave mouse piano at the bottom; octave buttons; 2–3 sliders each.
+  glitch. 2–3 sliders each.
+- **Keyboard modes:** `piano` is the two-octave black/white piano at the bottom.
+  `smart keys` shows only 12 white keys covering the selected project scale, with the
+  computer keys `a s d f g h j k l ; ' \` mapped in order to those 12 notes. Smart keys
+  are polyphonic and mouse-playable too.
+- **Scales:** choose key (C, Db, D, Eb, E, F, Gb, G, Ab, A, Bb, B) and scale type:
+  `major`, `minor` (natural minor) or `pentatonic` (major pentatonic: 1 2 3 5 6).
+  Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
+  Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain `instrument/input → distortion → reverb → gain`.
   Both are custom DSP with bypass. Distortion: drive, tone, mix, level. Reverb: decay,
   damping, mix. Glitch/crush lives inside the glitch voice, not a track effect.
@@ -43,7 +51,33 @@ backend, falls back to ALSA).
 - **Autosave:** one project under `${XDG_DATA_HOME:-~/.local/share}/reckoner-daw/`;
   restored on next launch.
 
-## Shortcuts / limits (v1 demo)
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| `a s d f g h j k l ; ' \` | Play the 12 scale notes in **smart keys** mode (plain keys only; polyphonic) |
+| `S` | Split selected clip at the playhead (piano mode) |
+| `Shift+S` | Split in either mode — this is the split shortcut while smart keys are active, since plain `S` is the second scale note |
+| `Delete` / `Backspace` | Delete selected clip |
+| `←` / `→` | Seek timeline back / forward 1 second (`Shift` = 4 seconds) |
+| `↑` / `↓` | Select previous / next track |
+| `Home` / `End` | Seek to start / end of arrangement |
+| `Space` | Play / pause |
+| `R` | Record / stop recording |
+| `M` | Mute / unmute active track |
+| `=` / `-` | Zoom timeline in / out |
+| `Ctrl+N` | New instrument track (keys) |
+| `Ctrl+Shift+N` | New audio track |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste clip at playhead on active track |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
+| `Ctrl+S` | Save project now |
+| `Ctrl+E` | Export WAV |
+
+The same hints are printed directly above the on-screen keys. Shortcut key-repeat is
+ignored; press again rather than holding. Arrow seeking is disabled while playing.
+
+## Limits (v1 demo)
 
 - Editing handles only shorten clips (no un-trim); single-clip selection/clipboard.
 - Browser-free, but no VST/plugin hosting, automation, tempo/grid/metronome, loops,
@@ -66,5 +100,5 @@ backend, falls back to ALSA).
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 13 headless tests: edits, DSP, engine, export, storage
+cd ~/Projects/daw && cargo test --release    # 14 headless tests: edits, smart-key scales/spelling, DSP, engine, export, storage
 ```
