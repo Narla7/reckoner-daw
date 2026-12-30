@@ -173,6 +173,15 @@ impl Reverb {
     }
 }
 
+/// Constant-power stereo balance for a pan value in -1..=1, normalized so the
+/// centre is unity on both channels (hard left/right is +3 dB on one side).
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let angle = (p + 1.0) * PI * 0.25;
+    let root2 = 2.0f32.sqrt();
+    ((angle.cos() * root2).clamp(0.0, 1.42), (angle.sin() * root2).clamp(0.0, 1.42))
+}
+
 // ------------------------------------------------------------ vinyl crackle
 
 /// Adds a vinyl-surface bed to the track: filtered hiss plus random dust

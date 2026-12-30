@@ -234,6 +234,8 @@ pub struct Track {
     pub name: String,
     pub kind: TrackKind,
     pub gain: f32,
+    #[serde(default)]
+    pub pan: f32,
     pub muted: bool,
     pub params: [f32; 3],
     #[serde(default)]
@@ -391,6 +393,7 @@ impl Project {
             name,
             kind,
             gain: 0.8,
+            pan: 0.0,
             muted: false,
             params,
             distortion: DistortionSettings::default(),
@@ -410,6 +413,31 @@ impl Project {
         if self.active == Some(id) {
             self.active = self.tracks.first().map(|t| t.id);
         }
+    }
+
+    /// Clone a track's settings and all of its clips directly below it.
+    /// Fresh ids are allocated; audio clips share the immutable take buffers.
+    pub fn duplicate_track(&mut self, id: TrackId) -> Option<TrackId> {
+        let index = self.tracks.iter().position(|t| t.id == id)?;
+        let mut copy = self.tracks[index].clone();
+        let new_id = self.alloc_id();
+        copy.id = new_id;
+        copy.name = format!("{} copy", copy.name);
+        copy.muted = false;
+        let new_clips: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|c| c.track == id)
+            .cloned()
+            .collect();
+        self.tracks.insert(index + 1, copy);
+        for mut c in new_clips {
+            c.id = self.alloc_id();
+            c.track = new_id;
+            self.clips.push(c);
+        }
+        self.active = Some(new_id);
+        Some(new_id)
     }
 
     pub fn clip(&self, id: ClipId) -> Option<&Clip> {
@@ -789,5 +817,44 @@ mod tests {
         let c_pent = smart_pitches(48, 0, ScaleKind::Pentatonic);
         assert_eq!(c_pent, [48, 50, 52, 55, 57, 60, 62, 64, 67, 69, 72, 74]);
         assert_eq!(names(0, ScaleKind::Pentatonic)[..8].join(" "), "C D E G A C D E");
+    }
+
+    #[test]
+    fn duplicating_track_copies_settings_and_clips_below_it() {
+        let mut p = Project::default();
+        let src = p.tracks[1].id;
+        let t = p.track_mut(src).unwrap();
+        t.name = "lead".into();
+        t.gain = 0.42;
+        t.pan = -0.6;
+        t.params = [0.1, 0.2, 0.3];
+        t.vinyl.bypass = false;
+        p.clips.push(Clip {
+            id: 0,
+            track: src,
+            start: 100,
+            dur: 500,
+            kind: ClipKind::Instrument {
+                notes: vec![Note { pitch: 60, start: 0, len: 500 }],
+            },
+        });
+        let clip_id = p.alloc_id();
+        p.clip_mut(0).unwrap().id = clip_id;
+        let new_id = p.duplicate_track(src).unwrap();
+        assert_ne!(new_id, src);
+        assert_eq!(p.tracks[1].id, src);
+        assert_eq!(p.tracks[2].id, new_id, "copy sits directly below its source");
+        let copy = p.track(new_id).unwrap();
+        assert_eq!(copy.name, "lead copy");
+        assert!((copy.gain - 0.42).abs() < 1e-6);
+        assert!((copy.pan + 0.6).abs() < 1e-6);
+        assert_eq!(copy.params, [0.1, 0.2, 0.3]);
+        assert!(!copy.vinyl.bypass);
+        let copies: Vec<_> = p.track_clips(new_id).collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].start, 100);
+        assert_eq!(copies[0].dur, 500);
+        assert_ne!(copies[0].id, clip_id);
+        assert_eq!(p.active, Some(new_id));
     }
 }

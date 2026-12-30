@@ -67,6 +67,13 @@ enum SliderTarget {
     Dist(TrackId, usize),
     Rev(TrackId, usize),
     Vinyl(TrackId, usize),
+    Pan(TrackId),
+}
+
+#[derive(Clone)]
+struct RenameState {
+    track: TrackId,
+    text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +130,7 @@ pub struct DawApp {
     drag: Option<DragState>,
     playhead_drag: bool,
     vdrag: Option<VDrag>,
+    rename: Option<RenameState>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
     tl_size: Rc<Cell<(f32, f32)>>,
     monitor: bool,
@@ -157,6 +165,7 @@ impl DawApp {
             drag: None,
             playhead_drag: false,
             vdrag: None,
+            rename: None,
             tl_origin: Rc::new(Cell::new(Point::default())),
             tl_size: Rc::new(Cell::new((0.0, 0.0))),
             monitor: false,
@@ -220,6 +229,7 @@ impl DawApp {
         LiveTrackSpec {
             track_id: track.id,
             gain: track.gain,
+            pan: track.pan,
             muted: track.muted,
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
@@ -449,6 +459,66 @@ impl DawApp {
         self.selected = None;
         self.push_active();
         self.save();
+    }
+
+    fn begin_rename(&mut self, id: TrackId) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before renaming tracks");
+            return;
+        }
+        let Some(text) = self.project.track(id).map(|t| t.name.clone()) else { return };
+        self.release_all_notes();
+        self.rename = Some(RenameState { track: id, text });
+        self.set_status("renaming track · type a name, enter saves, esc cancels");
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(r) = self.rename.take() else { return };
+        let name = r.text.trim().to_string();
+        let Some(t) = self.project.track(r.track) else { return };
+        if name.is_empty() {
+            self.set_status("rename cancelled · empty name");
+            return;
+        }
+        if t.name == name {
+            self.set_status("name unchanged");
+            return;
+        }
+        self.snapshot();
+        if let Some(t) = self.project.track_mut(r.track) {
+            t.name = name.clone();
+        }
+        self.save();
+        self.set_status(format!("renamed track → {name}"));
+    }
+
+    fn cancel_rename(&mut self) {
+        if self.rename.take().is_some() {
+            self.set_status("rename cancelled");
+        }
+    }
+
+    fn duplicate_track(&mut self, id: TrackId) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before duplicating tracks");
+            return;
+        }
+        self.release_all_notes();
+        self.snapshot();
+        match self.project.duplicate_track(id) {
+            Some(new_id) => {
+                self.selected = None;
+                self.push_active();
+                self.save();
+                let name = self
+                    .project
+                    .track(new_id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                self.set_status(format!("duplicated track → {name}"));
+            }
+            None => self.set_status("select a track to duplicate"),
+        }
     }
 
     /// Open the desktop file picker, then import each chosen audio file as a
@@ -772,6 +842,41 @@ impl DawApp {
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let mods = ks.modifiers;
+
+        // While the rename modal is open it owns the keyboard: plain typing
+        // edits the name, Enter saves, Esc cancels; all DAW shortcuts pause.
+        if self.rename.is_some() {
+            if mods.control || mods.platform || mods.alt {
+                return;
+            }
+            match key {
+                "escape" => {
+                    self.cancel_rename();
+                    return;
+                }
+                "enter" => {
+                    self.commit_rename();
+                    return;
+                }
+                _ => {}
+            }
+            let mut r = self.rename.take().unwrap();
+            if key == "backspace" {
+                r.text.pop();
+            } else if key == "space" {
+                if r.text.chars().count() < 28 {
+                    r.text.push(' ');
+                }
+            } else if let Some(ch) = ks.key_char.as_deref() {
+                if let Some(c) = ch.chars().next() {
+                    if !c.is_control() && r.text.chars().count() < 28 {
+                        r.text.push(c);
+                    }
+                }
+            }
+            self.rename = Some(r);
+            return;
+        }
 
         if mods.control {
             if ev.is_held {
@@ -1101,6 +1206,13 @@ impl DawApp {
                 }
                 self.push_spec(id, active);
             }
+            SliderTarget::Pan(id) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    t.pan = (v * 2.0 - 1.0).clamp(-1.0, 1.0);
+                }
+                self.push_spec(id, active);
+            }
         }
         self.save();
     }
@@ -1133,6 +1245,9 @@ impl DawApp {
                     _ => t.vinyl.tone,
                 })
                 .unwrap_or(0.0),
+            SliderTarget::Pan(id) => get_track(id)
+                .map(|t| (t.pan.clamp(-1.0, 1.0) + 1.0) * 0.5)
+                .unwrap_or(0.5),
         }
     }
 
@@ -1228,7 +1343,7 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
-        self.set_status("spring reverb reset to defaults · on");
+        self.set_status("reverb reset to defaults · on");
     }
 
     fn reset_vinyl(&mut self, id: TrackId) {
@@ -1651,6 +1766,98 @@ fn slider(
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let x = (ev.position.x.as_f32() - o3.get().x.as_f32()) / w3.get().max(1.0);
                         this.set_slider(target, x);
+                        cx.notify();
+                    }
+                })),
+        )
+}
+
+fn pan_label(pan: f32) -> String {
+    let p = pan.clamp(-1.0, 1.0);
+    if p.abs() < 0.005 {
+        "center".to_string()
+    } else if p < 0.0 {
+        format!("L {:.0}", -p * 100.0)
+    } else {
+        format!("R {:.0}", p * 100.0)
+    }
+}
+
+/// Horizontal pan control: -1 = hard left, 0 = centre, +1 = hard right.
+fn pan_slider(
+    id: (&'static str, usize),
+    track: TrackId,
+    pan: f32,
+    cx: &mut Context<DawApp>,
+) -> impl IntoElement + use<> {
+    let v = ((pan.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0);
+    let origin: Rc<Cell<Point<Pixels>>> = Rc::new(Cell::new(Point::default()));
+    let width: Rc<Cell<f32>> = Rc::new(Cell::new(100.0));
+    let o1 = origin.clone();
+    let w1 = width.clone();
+    let o2 = origin.clone();
+    let w2 = width.clone();
+    let o3 = origin;
+    let w3 = width;
+    let canvas_el = canvas(
+        move |bounds: Bounds<Pixels>, _window, _cx| {
+            o1.set(bounds.origin);
+            w1.set(bounds.size.width.as_f32());
+        },
+        move |bounds: Bounds<Pixels>, _state, window, _cx| {
+            let x = bounds.origin.x.as_f32();
+            let y = bounds.origin.y.as_f32() + 3.0;
+            let w = bounds.size.width.as_f32();
+            paint_quad_solid(window, x, y, w, 8.0, ROW, 1.0, BORDER, 1.0);
+            let inner_x = x + 1.0;
+            let inner_w = (w - 2.0).max(0.0);
+            let center = inner_x + inner_w * 0.5;
+            let pos_x = inner_x + inner_w * v;
+            if pos_x >= center {
+                paint_quad_solid(window, center, y + 1.0, pos_x - center, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+            } else {
+                paint_quad_solid(window, pos_x, y + 1.0, center - pos_x, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+            }
+            paint_quad_solid(window, center - 0.5, y, 1.0, 8.0, MUTED, 0.8, MUTED, 0.0);
+            paint_quad_solid(window, pos_x - 1.0, y - 1.0, 3.0, 10.0, FG, 1.0, FG, 0.0);
+        },
+    )
+    .size(px(10.0))
+    .w_full();
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .w_full()
+                .text_size(px(9.5))
+                .text_color(rgb(MUTED))
+                .child("pan")
+                .child(pan_label(pan)),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(14.0))
+                .cursor_pointer()
+                .child(canvas_el)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        let x = (ev.position.x.as_f32() - o2.get().x.as_f32()) / w2.get().max(1.0);
+                        this.set_slider(SliderTarget::Pan(track), x.clamp(0.0, 1.0));
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let x = (ev.position.x.as_f32() - o3.get().x.as_f32()) / w3.get().max(1.0);
+                        this.set_slider(SliderTarget::Pan(track), x.clamp(0.0, 1.0));
                         cx.notify();
                     }
                 })),
@@ -2479,26 +2686,34 @@ impl Render for DawApp {
 
         // ---- inspector
         let mut insp_children: Vec<gpui::Div> = Vec::new();
-        insp_children.push(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(section_title("track"))
-                .child(
-                    div()
-                        .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
-                        .child(match state {
-                            ST_PLAYING => "playing",
-                            ST_PAUSED => "paused",
-                            ST_RECORDING => "recording",
-                            _ => "click timeline to move playhead",
-                        }),
-                ),
-        );
         if let Some(t) = self.project.active_track().cloned() {
             let tid = t.id;
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(22.0))
+                    .child(section_title("track"))
+                    .child(div().flex_1())
+                    .child(button(
+                        ("ren_t", tid as usize),
+                        "rename",
+                        false,
+                        can_edit,
+                        cx,
+                        move |app, _cx| app.begin_rename(tid),
+                    ))
+                    .child(button(
+                        ("dup_t", tid as usize),
+                        "duplicate",
+                        false,
+                        can_edit,
+                        cx,
+                        move |app, _cx| app.duplicate_track(tid),
+                    )),
+            );
             insp_children.push(
                 div()
                     .flex()
@@ -2573,13 +2788,30 @@ impl Render for DawApp {
                         }),
                 );
             }
-            insp_children.push(div().w_full().child(slider(
-                ("sldgain", tid as usize),
-                "gain",
-                t.gain,
-                SliderTarget::Gain(tid),
-                cx,
-            )));
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .w_full()
+                    .child(
+                        div().flex_1().min_w_0().child(slider(
+                            ("sldgain", tid as usize),
+                            "gain",
+                            t.gain,
+                            SliderTarget::Gain(tid),
+                            cx,
+                        )),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(pan_slider(
+                            ("sldpan", tid as usize),
+                            tid,
+                            t.pan,
+                            cx,
+                        )),
+                    ),
+            );
 
             // distortion — "bl driver" plugin card
             let d = t.distortion.clone();
@@ -2724,7 +2956,7 @@ impl Render for DawApp {
                     .child(dist_fields),
             );
 
-            // reverb — "spring reverb" plugin card; drag Amount up/down
+            // reverb plugin card; drag Amount up/down
             let rv = t.reverb.clone();
             let r_on = !rv.bypass;
             let rev_header = div()
@@ -2741,7 +2973,7 @@ impl Render for DawApp {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if r_on { FG } else { MUTED }))
-                        .child("spring reverb"),
+                        .child("reverb"),
                 )
                 .child(div().flex_1())
                 .child(button(
@@ -2988,6 +3220,7 @@ impl Render for DawApp {
                     .child(vinyl_fields),
             );
         } else {
+            insp_children.push(div().flex().items_center().child(section_title("track")));
             insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("no track selected"));
         }
         let inspector = div()
@@ -3342,8 +3575,90 @@ impl Render for DawApp {
                 self.view_start
             ));
 
+        let rename_overlay: Option<gpui::AnyElement> = self.rename.as_ref().map(|r| {
+            let text = r.text.clone();
+            div()
+                .id("rename_backdrop")
+                .occlude()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).alpha(0.62))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .occlude()
+                        .w(px(380.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(PLUGIN_BG))
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(ACCENT))
+                                .child("rename track"),
+                        )
+                        .child(
+                            div()
+                                .h(px(36.0))
+                                .px(px(9.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .bg(rgb(ROW))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(rgb(FG))
+                                        .child(text),
+                                )
+                                .child(div().w(px(7.0)).h(px(15.0)).bg(rgb(FG))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(rgb(MUTED))
+                                .child("type to edit · enter saves · esc cancels · shortcuts pause while renaming"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .child(button(("ren_cancel", 0), "cancel", false, true, cx, |app, _cx| {
+                                    app.cancel_rename()
+                                }))
+                                .child(button(("ren_save", 0), "save", true, true, cx, |app, _cx| {
+                                    app.commit_rename()
+                                })),
+                        ),
+                )
+                .into_any_element()
+        });
+
         div()
             .id("daw-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -3370,6 +3685,7 @@ impl Render for DawApp {
             .child(workspace)
             .child(keyboard)
             .child(status)
+            .when_some(rename_overlay, |d, overlay| d.child(overlay))
     }
 }
 

@@ -18,7 +18,12 @@ backend, falls back to ALSA).
 
 - **Tracks:** audio and instrument tracks (start with one of each); add/remove,
   arm (one armed track at a time), mute, gain, master gain. Click a header or clip
-  to make it active.
+  to make it active. The inspector has `rename` (modal editor: type, Enter/`save`,
+  Esc/`cancel`; shortcuts pause while it is open) and `duplicate` (copies settings,
+  effects, pan and all clips onto a new track directly below, sharing audio takes,
+  with fresh ids). Every track has a horizontal **pan** control beside gain: drag
+  left for L, right for R, centre = both channels; constant-power panning is
+  applied to live preview and export.
 - **Import:** the `import audio` toolbar button (or `Ctrl+I`) opens the desktop file
   picker. Chosen files (wav, mp3, flac, ogg/vorbis, and the other codecs supported by
   Symphonia) are decoded, downmixed to mono, resampled to 48 kHz, and each becomes a
@@ -52,12 +57,12 @@ backend, falls back to ALSA).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain
-  `instrument/input/imported clip → distortion → vinyl crackle → reverb → gain`.
+  `instrument/input/imported clip → distortion → vinyl crackle → reverb → pan → gain`.
   All three are custom DSP with bypass, drawn as compact plugin cards in the inspector:
   - **bl driver** (distortion): jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
     and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
-  - **spring reverb**: concentric ripple display with an `Amount` pill; drag up to
+  - **reverb**: concentric ripple display with an `Amount` pill; drag up to
     increase reverb (mix) and down to decrease it (0–100%). Bottom fields `Decay`
     (seconds) and `Damping` (%) also drag vertically. The pill switch bypasses it.
   - **vinyl crackle**: a generated vinyl-surface layer (filtered hiss plus random dust
@@ -128,5 +133,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 17 headless tests: edits, smart-key scales/spelling, vinyl crackle, audio import decoding/resampling, DSP, engine, export, storage
+cd ~/Projects/daw && cargo test --release    # 19 headless tests: edits, smart-key scales/spelling, vinyl crackle, audio import decoding/resampling, track duplicate/pan, DSP, engine, export, storage
 ```

@@ -1,4 +1,4 @@
-use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle};
+use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle, pan_gains};
 use crate::model::{
     ClipKind, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind, VinylSettings,
 };
@@ -34,6 +34,7 @@ pub struct NoteItem {
 pub struct TrackPlan {
     pub track_id: TrackId,
     pub gain: f32,
+    pub pan: f32,
     pub muted: bool,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
@@ -89,6 +90,7 @@ impl PlaybackPlan {
             tracks.push(TrackPlan {
                 track_id: t.id,
                 gain: t.gain,
+                pan: t.pan,
                 muted: t.muted,
                 dist: t.distortion.clone(),
                 rev: t.reverb.clone(),
@@ -106,6 +108,7 @@ impl PlaybackPlan {
 pub struct LiveTrackSpec {
     pub track_id: TrackId,
     pub gain: f32,
+    pub pan: f32,
     pub muted: bool,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
@@ -166,6 +169,7 @@ impl Shared {
 struct RtTrack {
     id: TrackId,
     gain: f32,
+    pan: f32,
     muted: bool,
     dist: Distortion,
     rev: Reverb,
@@ -200,6 +204,7 @@ impl RtTransport {
                 RtTrack {
                     id: tp.track_id,
                     gain: tp.gain,
+                    pan: tp.pan,
                     muted: tp.muted,
                     dist: Distortion::new(tp.dist.clone()),
                     rev: Reverb::new(tp.rev.clone()),
@@ -405,6 +410,7 @@ impl Engine {
                     for rt in tr.tracks.iter_mut() {
                         if rt.id == spec.track_id {
                             rt.gain = spec.gain;
+                            rt.pan = spec.pan;
                             rt.muted = spec.muted;
                             rt.dist.set_settings(spec.dist.clone());
                             rt.rev.set_settings(spec.rev.clone());
@@ -545,9 +551,10 @@ impl Engine {
                 rt.vinyl.process(&mut l, &mut r);
                 rt.rev.process(&mut l, &mut r);
                 let g = rt.gain.clamp(0.0, 1.5);
+                let (pg_l, pg_r) = pan_gains(rt.pan);
                 for i in 0..frames {
-                    master_l[i] += l[i] * g;
-                    master_r[i] += r[i] * g;
+                    master_l[i] += l[i] * g * pg_l;
+                    master_r[i] += r[i] * g * pg_r;
                 }
             }
         }
@@ -572,9 +579,10 @@ impl Engine {
                 p.vinyl.process(&mut l, &mut r);
                 p.rev.process(&mut l, &mut r);
                 let g = p.spec.gain.clamp(0.0, 1.5);
+                let (pg_l, pg_r) = pan_gains(p.spec.pan);
                 for i in 0..frames {
-                    master_l[i] += l[i] * g;
-                    master_r[i] += r[i] * g;
+                    master_l[i] += l[i] * g * pg_l;
+                    master_r[i] += r[i] * g * pg_r;
                 }
             }
         }
@@ -742,6 +750,7 @@ mod tests {
         LiveTrackSpec {
             track_id: track.id,
             gain: track.gain,
+            pan: track.pan,
             muted: track.muted,
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
@@ -865,6 +874,51 @@ mod tests {
         e.render(&mut block, 2);
         assert_eq!(e.state, ST_PAUSED);
         assert_eq!(e.pos, 9600);
+    }
+
+    #[test]
+    fn engine_pan_places_track_left_or_right() {
+        for (pan, expect_left) in [(-1.0f32, true), (1.0f32, false)] {
+            let (mut e, cmds, _input, _rx) = test_engine();
+            let mut p = Project::default();
+            let audio_track = &mut p.tracks[0];
+            audio_track.gain = 1.0;
+            audio_track.pan = pan;
+            audio_track.distortion.bypass = true;
+            audio_track.reverb.bypass = true;
+            audio_track.vinyl.bypass = true;
+            p.clips.push(Clip {
+                id: 300,
+                track: audio_track.id,
+                start: 0,
+                dur: 1024,
+                kind: ClipKind::Audio {
+                    take: 5,
+                    src_start: 0,
+                    reversed: false,
+                },
+            });
+            let mut takes = std::collections::HashMap::new();
+            takes.insert(5u64, Arc::new(vec![0.5f32; 1024]));
+            let plan = Arc::new(PlaybackPlan::from_project(&p, &takes));
+            cmds.push(EngineCommand::SetMasterGain(1.0)).unwrap();
+            cmds.push(EngineCommand::Play { from: 0, plan }).unwrap();
+            let mut block = vec![0.0f32; 1024 * 2];
+            e.render(&mut block, 2);
+            let (peak_l, peak_r) = block
+                .chunks(2)
+                .fold((0.0f32, 0.0f32), |(l, r), f| (l.max(f[0].abs()), r.max(f[1].abs())));
+            if expect_left {
+                assert!(peak_l > 0.5, "pan -1 should fill left, got {peak_l}");
+                assert!(peak_r < 1e-5, "pan -1 should silence right, got {peak_r}");
+            } else {
+                assert!(peak_r > 0.5, "pan +1 should fill right, got {peak_r}");
+                assert!(peak_l < 1e-5, "pan +1 should silence left, got {peak_l}");
+            }
+        }
+        // Centre is unity on both sides.
+        let (l, r) = pan_gains(0.0);
+        assert!((l - 1.0).abs() < 1e-4 && (r - 1.0).abs() < 1e-4);
     }
 
     #[test]

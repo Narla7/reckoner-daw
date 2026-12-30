@@ -1,4 +1,4 @@
-use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle};
+use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle, pan_gains};
 use crate::model::{ClipKind, TrackKind, SR};
 use crate::model::Project;
 use std::collections::HashMap;
@@ -109,9 +109,10 @@ pub fn render_mix(
         let mut rev = Reverb::new(t.reverb.clone());
         rev.process(&mut l, &mut r);
         let g = t.gain.clamp(0.0, 1.5);
+        let (pg_l, pg_r) = pan_gains(t.pan);
         for i in 0..total {
-            mix_l[i] += l[i] * g;
-            mix_r[i] += r[i] * g;
+            mix_l[i] += l[i] * g * pg_l;
+            mix_r[i] += r[i] * g * pg_r;
         }
     }
     let mg = master_gain.clamp(0.0, 1.5);
