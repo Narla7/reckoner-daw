@@ -1,6 +1,6 @@
-use crate::dsp::{Distortion, Instrument, Reverb};
+use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle};
 use crate::model::{
-    ClipKind, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind,
+    ClipKind, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind, VinylSettings,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -37,6 +37,7 @@ pub struct TrackPlan {
     pub muted: bool,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
+    pub vinyl: VinylSettings,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub audio: Vec<AudioItem>,
     pub notes: Vec<NoteItem>,
@@ -91,6 +92,7 @@ impl PlaybackPlan {
                 muted: t.muted,
                 dist: t.distortion.clone(),
                 rev: t.reverb.clone(),
+                vinyl: t.vinyl.clone(),
                 instrument: t.instrument().map(|k| (k, t.params)),
                 audio,
                 notes,
@@ -107,6 +109,7 @@ pub struct LiveTrackSpec {
     pub muted: bool,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
+    pub vinyl: VinylSettings,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub monitor: bool,
     pub preview: bool,
@@ -166,6 +169,7 @@ struct RtTrack {
     muted: bool,
     dist: Distortion,
     rev: Reverb,
+    vinyl: VinylCrackle,
     instrument: Option<Instrument>,
     audio: Vec<AudioItem>,
     notes: Vec<NoteItem>,
@@ -199,6 +203,7 @@ impl RtTransport {
                     muted: tp.muted,
                     dist: Distortion::new(tp.dist.clone()),
                     rev: Reverb::new(tp.rev.clone()),
+                    vinyl: VinylCrackle::new(tp.vinyl.clone()),
                     instrument,
                     audio: tp.audio.clone(),
                     notes: tp.notes.clone(),
@@ -215,6 +220,7 @@ struct Preview {
     instrument: Option<Instrument>,
     dist: Distortion,
     rev: Reverb,
+    vinyl: VinylCrackle,
 }
 
 impl Preview {
@@ -227,6 +233,7 @@ impl Preview {
         Self {
             dist: Distortion::new(spec.dist.clone()),
             rev: Reverb::new(spec.rev.clone()),
+            vinyl: VinylCrackle::new(spec.vinyl.clone()),
             instrument,
             spec,
         }
@@ -243,6 +250,7 @@ impl Preview {
             }
             self.dist.set_settings(spec.dist.clone());
             self.rev.set_settings(spec.rev.clone());
+            self.vinyl.set_settings(spec.vinyl.clone());
             self.spec = spec;
         }
     }
@@ -400,6 +408,7 @@ impl Engine {
                             rt.muted = spec.muted;
                             rt.dist.set_settings(spec.dist.clone());
                             rt.rev.set_settings(spec.rev.clone());
+                            rt.vinyl.set_settings(spec.vinyl.clone());
                             if let (Some(inst), Some((_, p))) = (rt.instrument.as_mut(), spec.instrument) {
                                 inst.set_params(p);
                             }
@@ -533,6 +542,7 @@ impl Engine {
                     }
                 }
                 rt.dist.process(&mut l, &mut r);
+                rt.vinyl.process(&mut l, &mut r);
                 rt.rev.process(&mut l, &mut r);
                 let g = rt.gain.clamp(0.0, 1.5);
                 for i in 0..frames {
@@ -559,6 +569,7 @@ impl Engine {
                     r[i] = mono[i];
                 }
                 p.dist.process(&mut l, &mut r);
+                p.vinyl.process(&mut l, &mut r);
                 p.rev.process(&mut l, &mut r);
                 let g = p.spec.gain.clamp(0.0, 1.5);
                 for i in 0..frames {
@@ -734,6 +745,7 @@ mod tests {
             muted: track.muted,
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
+            vinyl: track.vinyl.clone(),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: false,
             preview,
@@ -868,6 +880,9 @@ mod tests {
             t.reverb.bypass = false;
             t.reverb.decay = 0.4;
             t.reverb.mix = 0.4;
+            t.vinyl.bypass = false;
+            t.vinyl.amount = 0.5;
+            t.vinyl.hiss = 0.3;
             p.clips.push(Clip {
                 id: 200,
                 track: t.id,

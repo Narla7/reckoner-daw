@@ -1,4 +1,4 @@
-use crate::dsp::{Distortion, Instrument, Reverb};
+use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle};
 use crate::model::{ClipKind, TrackKind, SR};
 use crate::model::Project;
 use std::collections::HashMap;
@@ -104,6 +104,8 @@ pub fn render_mix(
         }
         let mut dist = Distortion::new(t.distortion.clone());
         dist.process(&mut l, &mut r);
+        let mut vinyl = VinylCrackle::new(t.vinyl.clone());
+        vinyl.process(&mut l, &mut r);
         let mut rev = Reverb::new(t.reverb.clone());
         rev.process(&mut l, &mut r);
         let g = t.gain.clamp(0.0, 1.5);
@@ -196,6 +198,33 @@ mod tests {
         let first = i16::from_le_bytes([bytes[44], bytes[45]]);
         assert_eq!(first, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vinyl_crackle_is_rendered_into_the_mix() {
+        let mut p = Project::default();
+        let take: Arc<Vec<f32>> = Arc::new(vec![0.0f32; SR as usize]); // one second of silence
+        let t = &mut p.tracks[0];
+        t.gain = 1.0;
+        t.vinyl.bypass = false;
+        t.vinyl.amount = 0.8;
+        t.vinyl.hiss = 0.5;
+        p.clips.push(Clip {
+            id: 70,
+            track: p.tracks[0].id,
+            start: 0,
+            dur: SR as u64,
+            kind: CK::Audio { take: 1, src_start: 0, reversed: false },
+        });
+        let mut takes = HashMap::new();
+        takes.insert(1u64, take);
+        let (l, _) = render_mix(&p, &takes, 1.0);
+        let peak = l.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(peak > 0.01 && peak < 1.5, "vinyl mix peak {peak}");
+        assert!(l.iter().all(|x| x.is_finite()));
+        p.tracks[0].vinyl.bypass = true;
+        let (dry, _) = render_mix(&p, &takes, 1.0);
+        assert!(dry.iter().all(|x| x.abs() < 1e-6), "bypassed vinyl must stay silent");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::model::{DistortionSettings, InstrumentKind, ReverbSettings, SR};
+use crate::model::{DistortionSettings, InstrumentKind, ReverbSettings, SR, VinylSettings};
 use std::f32::consts::{PI, TAU};
 
 // ---------------------------------------------------------------- distortion
@@ -169,6 +169,71 @@ impl Reverb {
             }
             l[i] = dry_l * (1.0 - mix) + wl * mix;
             r[i] = dry_r * (1.0 - mix) + wr * mix;
+        }
+    }
+}
+
+// ------------------------------------------------------------ vinyl crackle
+
+/// Adds a vinyl-surface bed to the track: filtered hiss plus random dust
+/// clicks and pops. Amount drives both pop density and pop weight; Hiss is the
+/// constant bed; Tone is the low-pass brightness of the whole layer.
+pub struct VinylCrackle {
+    pub settings: VinylSettings,
+    rng: u32,
+    lp: [f32; 2],
+    pop: [f32; 2],
+}
+
+impl VinylCrackle {
+    pub fn new(settings: VinylSettings) -> Self {
+        Self {
+            settings,
+            rng: 0x9E37_79B9,
+            lp: [0.0; 2],
+            pop: [0.0; 2],
+        }
+    }
+
+    pub fn set_settings(&mut self, settings: VinylSettings) {
+        self.settings = settings;
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let s = &self.settings;
+        if s.bypass {
+            return;
+        }
+        let amount = s.amount.clamp(0.0, 1.0);
+        let hiss = s.hiss.clamp(0.0, 1.0);
+        let tone = s.tone.clamp(0.0, 1.0);
+        if amount <= 0.0001 && hiss <= 0.0001 {
+            return;
+        }
+        let sr = SR as f32;
+        let event_prob = (2.0 + amount * 34.0) / sr;
+        let hiss_gain = hiss * 0.05;
+        let fc = 400.0 * 2.0f32.powf(tone * 5.0);
+        let a = 1.0 - (-TAU * fc / sr).exp();
+        let pop_decay = 0.992;
+        let pop_weight = 0.25 + 0.75 * amount;
+        for i in 0..l.len() {
+            let mut add = [0.0f32; 2];
+            for ch in 0..2 {
+                let n = next_rand(&mut self.rng);
+                if 0.5 * (next_rand(&mut self.rng) + 1.0) < event_prob {
+                    let r = 0.5 * (next_rand(&mut self.rng) + 1.0);
+                    let sign = if next_rand(&mut self.rng) >= 0.0 { 1.0 } else { -1.0 };
+                    let amp = (0.12 + 0.75 * r * r) * pop_weight;
+                    self.pop[ch] += sign * amp;
+                }
+                self.pop[ch] *= pop_decay;
+                let raw = n * hiss_gain + self.pop[ch];
+                self.lp[ch] += a * (raw - self.lp[ch]);
+                add[ch] = self.lp[ch] * 0.9;
+            }
+            l[i] += add[0];
+            r[i] += add[1];
         }
     }
 }
@@ -603,5 +668,52 @@ mod tests {
             let last = tail[tail.len() - 512..].iter().fold(0.0f32, |a, x| a.max(x.abs()));
             assert!(last < 0.01, "{} did not release: {last}", kind.label());
         }
+    }
+
+    #[test]
+    fn vinyl_bypass_is_exact_and_more_amount_means_more_crackle() {
+        let dry: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.01).sin() * 0.2).collect();
+        let mut v = VinylCrackle::new(VinylSettings::default());
+        let mut l = dry.clone();
+        let mut r = dry.clone();
+        v.process(&mut l, &mut r);
+        assert_eq!(l, dry);
+        assert_eq!(r, dry);
+
+        let run = |amount: f32| {
+            let mut v = VinylCrackle::new(VinylSettings {
+                bypass: false,
+                amount,
+                hiss: 0.0,
+                tone: 0.6,
+            });
+            let n = SR as usize * 3;
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            v.process(&mut l, &mut r);
+            assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+            let peak = l.iter().chain(&r).fold(0.0f32, |a, x| a.max(x.abs()));
+            let energy: f32 = l.iter().chain(&r).map(|x| x * x).sum();
+            (peak, energy)
+        };
+        let (low_peak, low_energy) = run(0.1);
+        let (high_peak, high_energy) = run(0.9);
+        assert!(low_energy > 0.0, "vinyl produced no crackle");
+        assert!(high_energy > low_energy, "more amount should add more crackle");
+        assert!(high_peak > low_peak);
+        assert!(high_peak < 1.5, "crackle too hot: {high_peak}");
+
+        // The hiss bed alone adds quiet noise to a silent stereo pair.
+        let mut v = VinylCrackle::new(VinylSettings {
+            bypass: false,
+            amount: 0.0,
+            hiss: 0.7,
+            tone: 0.5,
+        });
+        let mut l = vec![0.0f32; 48000];
+        let mut r = vec![0.0f32; 48000];
+        v.process(&mut l, &mut r);
+        let peak = l.iter().chain(&r).fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(peak > 0.005 && peak < 0.2, "hiss peak {peak}");
     }
 }

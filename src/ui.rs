@@ -3,6 +3,7 @@ use crate::audio::{
     ST_PAUSED, ST_PLAYING, ST_RECORDING, ST_STOPPED,
 };
 use crate::export;
+use crate::import;
 use crate::model::{
     Clip, ClipKind, InstrumentKind, KeyboardMode, Project, ROOT_NAMES, SR, ScaleKind, Track,
     TrackId, TrackKind, smart_labels, smart_pitches,
@@ -10,11 +11,13 @@ use crate::model::{
 use crate::storage;
 use gpui::{
     BorderStyle, Bounds, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, point, prelude::*, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, point,
+    prelude::*, px, rgb, size,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -63,6 +66,7 @@ enum SliderTarget {
     Inst(TrackId, usize),
     Dist(TrackId, usize),
     Rev(TrackId, usize),
+    Vinyl(TrackId, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +223,7 @@ impl DawApp {
             muted: track.muted,
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
+            vinyl: track.vinyl.clone(),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: self.monitor
                 && preview
@@ -444,6 +449,89 @@ impl DawApp {
         self.selected = None;
         self.push_active();
         self.save();
+    }
+
+    /// Open the desktop file picker, then import each chosen audio file as a
+    /// fresh audio track with its clip starting at 0.
+    fn import_audio_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before importing");
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("import audio".into()),
+        });
+        self.set_status("choose audio file(s) to import…");
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        for path in paths {
+                            app.import_file(&path);
+                        }
+                    }
+                    Ok(Ok(None)) => app.set_status("import cancelled"),
+                    Ok(Err(e)) => app.set_status(format!("file picker failed: {e}")),
+                    Err(_) => app.set_status("import cancelled"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_file(&mut self, path: &Path) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before importing");
+            return;
+        }
+        let samples = match import::load_audio_file(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                self.set_status(format!("import failed ({name}): {e}"));
+                return;
+            }
+        };
+        let dur = samples.len() as u64;
+        let track_name = import::display_name(path);
+        let file_label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio")
+            .to_string();
+        self.release_all_notes();
+        self.snapshot();
+        let take_id = self.project.alloc_id();
+        let _ = storage::save_take(take_id, &samples);
+        let buf = Arc::new(samples);
+        self.peaks.insert(take_id, Arc::new(compute_peaks(&buf)));
+        self.takes.insert(take_id, buf);
+        let track_id = self.project.add_track(TrackKind::Audio);
+        if let Some(t) = self.project.track_mut(track_id) {
+            t.name = track_name;
+        }
+        let clip = Clip {
+            id: 0,
+            track: track_id,
+            start: 0,
+            dur,
+            kind: ClipKind::Audio {
+                take: take_id,
+                src_start: 0,
+                reversed: false,
+            },
+        };
+        let clip_id = self.project.add_clip_overwrite(clip);
+        self.selected = Some(clip_id);
+        self.project.active = Some(track_id);
+        self.push_active();
+        self.save();
+        self.status = format!("imported {file_label} · new audio track · {}", fmt_time(dur));
     }
 
     fn delete_track(&mut self, id: TrackId) {
@@ -680,7 +768,7 @@ impl DawApp {
         self.select_track(id);
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let mods = ks.modifiers;
@@ -716,6 +804,7 @@ impl DawApp {
                     }
                 }
                 ("e", _) => self.export(),
+                ("i", _) => self.import_audio_dialog(cx),
                 _ => {}
             }
             return;
@@ -1000,6 +1089,18 @@ impl DawApp {
                 }
                 self.push_spec(id, active);
             }
+            SliderTarget::Vinyl(id, field) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    let x = &mut t.vinyl;
+                    match field {
+                        0 => x.amount = v,
+                        1 => x.hiss = v,
+                        _ => x.tone = v,
+                    }
+                }
+                self.push_spec(id, active);
+            }
         }
         self.save();
     }
@@ -1023,6 +1124,13 @@ impl DawApp {
                     0 => t.reverb.decay,
                     1 => t.reverb.damping,
                     _ => t.reverb.mix,
+                })
+                .unwrap_or(0.0),
+            SliderTarget::Vinyl(id, f) => get_track(id)
+                .map(|t| match f {
+                    0 => t.vinyl.amount,
+                    1 => t.vinyl.hiss,
+                    _ => t.vinyl.tone,
                 })
                 .unwrap_or(0.0),
         }
@@ -1063,6 +1171,15 @@ impl DawApp {
         let active = self.project.active == Some(id);
         if let Some(t) = self.project.track_mut(id) {
             t.reverb.bypass = !t.reverb.bypass;
+        }
+        self.push_spec(id, active);
+        self.save();
+    }
+
+    fn toggle_vinyl(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.vinyl.bypass = !t.vinyl.bypass;
         }
         self.push_spec(id, active);
         self.save();
@@ -1568,8 +1685,8 @@ fn paint_distortion_visual(window: &mut Window, bounds: Bounds<Pixels>, drive: f
     let center = oy + h * 0.5;
     paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
     paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
-    let amp = 14.0 + 14.0 * drive;
-    let jag_amp = 4.0 + 7.0 * tone;
+    let amp = 12.0 + 12.0 * drive;
+    let jag_amp = 3.0 + 6.0 * tone;
     let mut b = PathBuilder::stroke(px(1.25));
     let steps = 180;
     for i in 0..=steps {
@@ -1610,6 +1727,37 @@ fn paint_reverb_visual(window: &mut Window, bounds: Bounds<Pixels>, mix: f32, de
         paint_circle(window, cx, cy, radius, alpha);
     }
     paint_circle(window, cx, cy, 4.0, lit * (0.10 + 0.20 * mix));
+}
+
+/// Vinyl display: groove rings with dust specks whose density follows crackle.
+fn paint_vinyl_visual(window: &mut Window, bounds: Bounds<Pixels>, amount: f32, hiss: f32, tone: f32, on: bool) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
+    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    let lit = if on { 1.0 } else { 0.25 };
+    // Grooves of the record.
+    for (k, radius) in [33.0f32, 29.5, 26.0, 22.5, 19.0, 15.5, 12.0, 8.5].iter().enumerate() {
+        let alpha = lit
+            * (0.06 + 0.05 * k as f32 * 0.3 + 0.10 * (1.0 - amount) + 0.08 * hiss)
+            * (0.65 + 0.35 * tone);
+        paint_circle(window, cx, cy, *radius, alpha);
+    }
+    // Centre hole.
+    paint_circle(window, cx, cy, 3.5, lit * 0.25);
+    // Dust specks / crackle marks, deterministic positions.
+    let specks = (10.0 + 46.0 * amount) as usize;
+    for k in 0..specks {
+        let a = k as f32 * 2.399_963;
+        let rr = 10.0 + ((k * 37) % 23) as f32;
+        let sx = cx + rr * a.cos();
+        let sy = cy + rr * a.sin();
+        paint_quad_solid(window, sx, sy, 1.4, 1.4, if on { FG } else { MUTED }, lit * (0.25 + 0.5 * amount), FG, 0.0);
+    }
 }
 
 fn drag_field(
@@ -1909,6 +2057,14 @@ impl Render for DawApp {
                 can_edit,
                 cx,
                 |app, _cx| app.add_track(TrackKind::Instrument(InstrumentKind::Keys)),
+            ))
+            .child(button(
+                ("b", 24),
+                "import audio",
+                false,
+                can_edit,
+                cx,
+                |app, cx| app.import_audio_dialog(cx),
             ));
 
         // ---- track rail
@@ -2377,7 +2533,7 @@ impl Render for DawApp {
                 .id(("fx_area_d", tid as usize))
                 .relative()
                 .w_full()
-                .h(px(84.0))
+                .h(px(74.0))
                 .cursor_row_resize()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2419,7 +2575,7 @@ impl Render for DawApp {
                     div()
                         .absolute()
                         .left(px(8.0))
-                        .top(px(35.0))
+                        .top(px(30.0))
                         .text_size(px(11.0))
                         .text_color(rgb(if d_on { FG } else { MUTED }))
                         .child(format!("{:.1}", d.drive * 10.0)),
@@ -2466,9 +2622,9 @@ impl Render for DawApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(8.0))
                     .rounded(px(10.0))
                     .bg(rgb(PLUGIN_BG))
                     .border_1()
@@ -2510,7 +2666,7 @@ impl Render for DawApp {
                 .id(("fx_area_r", tid as usize))
                 .relative()
                 .w_full()
-                .h(px(92.0))
+                .h(px(78.0))
                 .cursor_row_resize()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2552,7 +2708,7 @@ impl Render for DawApp {
                     div()
                         .absolute()
                         .left(px(8.0))
-                        .top(px(39.0))
+                        .top(px(32.0))
                         .text_size(px(11.0))
                         .text_color(rgb(if r_on { FG } else { MUTED }))
                         .child(format!("{:.1} %", rv.mix * 100.0)),
@@ -2589,9 +2745,9 @@ impl Render for DawApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(8.0))
                     .rounded(px(10.0))
                     .bg(rgb(PLUGIN_BG))
                     .border_1()
@@ -2601,23 +2757,151 @@ impl Render for DawApp {
                     .child(rev_area)
                     .child(rev_fields),
             );
+
+            // vinyl crackle — third plugin card; drag Crackle up/down for more/less
+            let vn = t.vinyl.clone();
+            let v_on = !vn.bypass;
+            let vinyl_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(fx_toggle((tid as usize) * 4 + 2, v_on, cx, move |app, _cx| {
+                    app.toggle_vinyl(tid)
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if v_on { FG } else { MUTED }))
+                        .child("vinyl crackle"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(MUTED))
+                        .child(if v_on { "on" } else { "bypass" }),
+                );
+            let (vn_amount, vn_hiss, vn_tone) = (vn.amount, vn.hiss, vn.tone);
+            let vinyl_area = div()
+                .id(("fx_area_v", tid as usize))
+                .relative()
+                .w_full()
+                .h(px(78.0))
+                .cursor_row_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.begin_vdrag(SliderTarget::Vinyl(tid, 0), ev.position.y.as_f32());
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    this.drag_vertical(ev);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().absolute().size_full().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                paint_vinyl_visual(window, bounds, vn_amount, vn_hiss, vn_tone, v_on);
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(32.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(if v_on { FG } else { MUTED }))
+                        .child(format!("{:.0} %", vn.amount * 100.0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill_badge("Crackle")),
+                );
+            let vinyl_fields = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .w_full()
+                .child(drag_field(
+                    (tid as usize) * 8 + 5,
+                    "Hiss",
+                    format!("{:.0} %", vn.hiss * 100.0),
+                    SliderTarget::Vinyl(tid, 1),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 8 + 6,
+                    "Tone",
+                    format!("{:.0} Hz", 400.0 * 2.0f32.powf(vn.tone * 5.0)),
+                    SliderTarget::Vinyl(tid, 2),
+                    cx,
+                ));
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PLUGIN_BG))
+                    .border_1()
+                    .border_color(rgb(if v_on { BORDER } else { PLUGIN_DIM }))
+                    .overflow_hidden()
+                    .child(vinyl_header)
+                    .child(vinyl_area)
+                    .child(vinyl_fields),
+            );
         } else {
             insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("no track selected"));
         }
         let inspector = div()
             .id("inspector")
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
             .w(px(INSPECT_W))
             .flex_none()
             .h_full()
-            .p(px(12.0))
+            .p(px(10.0))
             .bg(rgb(BG))
             .border_l_1()
             .border_color(rgb(ACCENT))
             .overflow_y_scroll()
-            .children(insp_children);
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(5.0))
+                    .w_full()
+                    .children(insp_children),
+            );
 
         let workspace = div()
             .id("workspace")
@@ -2791,7 +3075,7 @@ impl Render for DawApp {
         } else {
             "s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · home/end · wheel scroll"
         };
-        let hint_ctrl = "ctrl+n new instrument · ctrl+shift+n new audio track · ctrl+c / ctrl+x / ctrl+v copy / cut / paste · ctrl+z undo · ctrl+shift+z redo · ctrl+s save · ctrl+e export";
+        let hint_ctrl = "ctrl+n new instrument · ctrl+shift+n new audio track · ctrl+i import audio · ctrl+c / ctrl+x / ctrl+v copy / cut / paste · ctrl+z undo · ctrl+shift+z redo · ctrl+s save · ctrl+e export";
 
         let keyboard = div()
             .h(px(KEYBOARD_H))
@@ -2961,7 +3245,7 @@ impl Render for DawApp {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                this.on_key_down(ev);
+                this.on_key_down(ev, cx);
                 cx.notify();
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _window, cx| {

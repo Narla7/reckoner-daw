@@ -19,6 +19,11 @@ backend, falls back to ALSA).
 - **Tracks:** audio and instrument tracks (start with one of each); add/remove,
   arm (one armed track at a time), mute, gain, master gain. Click a header or clip
   to make it active.
+- **Import:** the `import audio` toolbar button (or `Ctrl+I`) opens the desktop file
+  picker. Chosen files (wav, mp3, flac, ogg/vorbis, and the other codecs supported by
+  Symphonia) are decoded, downmixed to mono, resampled to 48 kHz, and each becomes a
+  new audio track with its clip placed at 0. Names come from the file stem. Multiple
+  files can be selected.
 - **Transport:** record, play/pause, stop. Click the ruler to place the playhead.
 - **Timeline:** select clips; drag to move in time or between same-kind tracks;
   drag clip edges to shorten; split at playhead; cut / copy / paste at playhead;
@@ -46,14 +51,19 @@ backend, falls back to ALSA).
   `major`, `minor` (natural minor) or `pentatonic` (major pentatonic: 1 2 3 5 6).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
-- **Effects:** fixed per-track chain `instrument/input → distortion → reverb → gain`.
-  Both are custom DSP with bypass, drawn as compact plugin cards in the inspector:
+- **Effects:** fixed per-track chain
+  `instrument/input/imported clip → distortion → vinyl crackle → reverb → gain`.
+  All three are custom DSP with bypass, drawn as compact plugin cards in the inspector:
   - **bl driver** (distortion): jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
     and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
   - **spring reverb**: concentric ripple display with an `Amount` pill; drag up to
     increase reverb (mix) and down to decrease it (0–100%). Bottom fields `Decay`
     (seconds) and `Damping` (%) also drag vertically. The pill switch bypasses it.
+  - **vinyl crackle**: a generated vinyl-surface layer (filtered hiss plus random dust
+    clicks and pops) added to the track. Drag the record display / `Crackle` pill up
+    for more pops and weight, down for less; bottom `Hiss` and `Tone` fields also drag
+    vertically. Useful on imported audio tracks or any instrument; bypassed by default.
   - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.
@@ -85,6 +95,7 @@ backend, falls back to ALSA).
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 | `Ctrl+S` | Save project now |
 | `Ctrl+E` | Export WAV |
+| `Ctrl+I` | Import audio file(s) as new track(s) |
 
 The same hints are printed directly above the on-screen keys. Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
@@ -112,5 +123,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 14 headless tests: edits, smart-key scales/spelling, DSP, engine, export, storage
+cd ~/Projects/daw && cargo test --release    # 17 headless tests: edits, smart-key scales/spelling, vinyl crackle, audio import decoding/resampling, DSP, engine, export, storage
 ```

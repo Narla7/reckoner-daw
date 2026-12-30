@@ -203,6 +203,25 @@ impl ReverbSettings {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VinylSettings {
+    pub bypass: bool,
+    pub amount: f32,
+    pub hiss: f32,
+    pub tone: f32,
+}
+
+impl Default for VinylSettings {
+    fn default() -> Self {
+        Self {
+            bypass: true,
+            amount: 0.45,
+            hiss: 0.35,
+            tone: 0.55,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
@@ -221,6 +240,8 @@ pub struct Track {
     pub distortion: DistortionSettings,
     #[serde(default)]
     pub reverb: ReverbSettings,
+    #[serde(default)]
+    pub vinyl: VinylSettings,
 }
 
 impl Track {
@@ -374,6 +395,7 @@ impl Project {
             params,
             distortion: DistortionSettings::default(),
             reverb: ReverbSettings::default(),
+            vinyl: VinylSettings::default(),
         });
         self.active = Some(id);
         id
