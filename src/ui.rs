@@ -42,7 +42,6 @@ const INSPECT_W: f32 = 314.0;
 const HANDLE_W: f32 = 7.0;
 const MIN_CLIP_FRAMES: u64 = (SR as u64) / 20; // 50 ms
 const PEAK_BUCKET: usize = 512;
-const WHITE_W: f32 = 62.0; // regular piano: 14 white keys = 868px
 const KEY_H: f32 = 96.0;
 const KEYBOARD_H: f32 = 140.0;
 const FONT: &str = "JetBrains Mono";
@@ -568,21 +567,51 @@ impl DawApp {
 
     // ------------------------------------------------------------ midi editor
 
+    /// Open the MIDI editor for the selected instrument clip, or fall back to
+    /// the active instrument track's clip (at the playhead / first clip) and
+    /// finally to any instrument clip in the project.
     fn open_midi_editor(&mut self) {
         if !self.can_edit() {
             self.set_status("pause or stop before editing notes");
             return;
         }
-        let Some(cid) = self.selected else {
-            self.set_status("select an instrument clip first, then press midi");
+        let mut target: Option<ClipId> = None;
+        if let Some(cid) = self.selected {
+            if self.project.clip(cid).map(|c| !c.is_audio()).unwrap_or(false) {
+                target = Some(cid);
+            }
+        }
+        if target.is_none() {
+            if let Some(active) = self.project.active_track_id() {
+                let clips: Vec<&Clip> = self
+                    .project
+                    .track_clips(active)
+                    .filter(|c| !c.is_audio())
+                    .collect();
+                target = clips
+                    .iter()
+                    .find(|c| self.playhead >= c.start && self.playhead < c.end())
+                    .or_else(|| clips.first())
+                    .map(|c| c.id);
+            }
+        }
+        if target.is_none() {
+            target = self.project.clips.iter().find(|c| !c.is_audio()).map(|c| c.id);
+        }
+        let Some(cid) = target else {
+            self.notice = Some(Notice {
+                title: "no instrument clip yet".to_string(),
+                detail: "Record notes on an instrument track first (arm it, press record, play the keyboard), or import a MIDI clip. Then open the MIDI editor to move and resize notes.".to_string(),
+            });
             return;
         };
-        let Some(clip) = self.project.clip(cid) else { return };
-        if clip.is_audio() {
-            self.set_status("midi editor works on instrument clips, not audio clips");
-            return;
+        if let Some(c) = self.project.clip(cid) {
+            let track = c.track;
+            self.selected = Some(cid);
+            self.project.active = Some(track);
         }
         self.release_all_notes();
+        self.push_active();
         self.midi = Some(MidiEditor {
             clip: cid,
             selected: None,
@@ -1303,6 +1332,7 @@ impl DawApp {
                 }
                 ("e", _) => self.export_audio_dialog(cx),
                 ("i", _) => self.import_audio_dialog(cx),
+                ("m", _) => self.open_midi_editor(),
                 ("-", _) | ("_", _) => self.seek(0),
                 ("+", _) | ("=", _) => {
                     let end = self.project.end_frame();
@@ -1901,6 +1931,15 @@ impl DawApp {
                 self.set_status("pause or stop before editing clips");
             }
             Some(clip) => {
+                // Double-clicking an instrument clip opens the MIDI editor.
+                if ev.click_count >= 2 && !clip.is_audio() {
+                    self.selected = Some(clip.id);
+                    self.project.active = Some(clip.track);
+                    self.drag = None;
+                    self.push_active();
+                    self.open_midi_editor();
+                    return;
+                }
                 let (x0, x1) = (self.frame_to_x(clip.start), self.frame_to_x(clip.end()));
                 let mode = if lx - x0 <= HANDLE_W {
                     DragMode::TrimL
@@ -2154,7 +2193,7 @@ fn button<L: Into<SharedString>, F: Fn(&mut DawApp, &mut Context<DawApp>) + 'sta
         .items_center()
         .justify_center()
         .h(px(22.0))
-        .px(px(8.0))
+        .px(px(6.0))
         .border_1()
         .border_color(rgb(if active { ACCENT } else { BORDER }))
         .bg(rgb(if active { HOVER } else { BG }))
@@ -2687,7 +2726,6 @@ impl Render for DawApp {
         let has_redo = !self.redo.is_empty();
         let has_sel = self.selected_clip().is_some();
         let sel_is_audio = self.selected_clip().map(|c| c.is_audio()).unwrap_or(false);
-        let sel_is_instrument = self.selected_clip().map(|c| !c.is_audio()).unwrap_or(false);
         let time_txt = fmt_time(playhead);
         let kb_enabled = self.can_play_keyboard() && self.audio.is_some();
         let held = self.held_pitches();
@@ -2841,9 +2879,9 @@ impl Render for DawApp {
             ))
             .child(button(
                 ("b", 25),
-                "midi",
+                "midi editor",
                 false,
-                can_edit && sel_is_instrument,
+                can_edit,
                 cx,
                 |app, _cx| app.open_midi_editor(),
             ))
@@ -2886,7 +2924,7 @@ impl Render for DawApp {
             ))
             .child(button(
                 ("b", 24),
-                "import audio",
+                "import",
                 false,
                 can_edit,
                 cx,
@@ -4014,32 +4052,49 @@ impl Render for DawApp {
 
         // ---- bottom keyboard: regular piano or scale-only smart keys
         let mut white_specs: Vec<(u8, String, String, f32, f32)> = Vec::new();
-        let mut black_specs: Vec<(u8, String, f32)> = Vec::new();
+        let mut black_specs: Vec<(u8, String, f32, f32)> = Vec::new();
         let kb_width: f32;
         if keyboard_mode == KeyboardMode::Piano {
+            // Regular piano: 3 octaves + the closing C = 22 white keys, spread
+            // across the full keyboard width just like smart keys.
+            const OCTAVES: i32 = 3;
+            let piano_whites = (OCTAVES * 7 + 1) as f32;
+            let piano_w = ((vp_w - 24.0).max(440.0)) / piano_whites;
+            let black_w = (piano_w * 0.58).clamp(18.0, 42.0);
             let white_offsets = [0i32, 2, 4, 5, 7, 9, 11];
             let black_pos = [(0usize, 1i32), (1, 3), (3, 6), (4, 8), (5, 10)];
-            for o in 0..2i32 {
+            for o in 0..OCTAVES {
                 for (wi, off) in white_offsets.iter().enumerate() {
                     let midi = (octave + o * 12 + *off) as u8;
                     white_specs.push((
                         midi,
                         note_name(midi).to_string(),
                         String::new(),
-                        (o as usize * 7 + wi) as f32 * WHITE_W,
-                        WHITE_W - 1.0,
+                        (o as usize * 7 + wi) as f32 * piano_w,
+                        piano_w - 1.0,
                     ));
                 }
                 for (wi, sem) in black_pos.iter().copied() {
                     let midi = (octave + o * 12 + sem) as u8;
+                    let boundary = (o as usize * 7 + wi + 1) as f32;
                     black_specs.push((
                         midi,
                         note_name(midi).to_string(),
-                        (o as usize * 7 + wi + 1) as f32 * WHITE_W - 18.0,
+                        boundary * piano_w - black_w * 0.5,
+                        black_w,
                     ));
                 }
             }
-            kb_width = 14.0 * WHITE_W - 1.0;
+            // Closing top C.
+            let top_midi = (octave + OCTAVES * 12) as u8;
+            white_specs.push((
+                top_midi,
+                note_name(top_midi).to_string(),
+                String::new(),
+                (piano_whites - 1.0) * piano_w,
+                piano_w - 1.0,
+            ));
+            kb_width = piano_whites * piano_w - 1.0;
         } else {
             // Smart keys fill the whole keyboard row: 22 white keys across the
             // available width, continuing the scale through both physical rows.
@@ -4114,7 +4169,7 @@ impl Render for DawApp {
             }
             white_keys.push(key);
         }
-        for (midi, label, left) in black_specs {
+        for (midi, label, left, width) in black_specs {
             let is_held = held.contains(&midi);
             let key_enabled = kb_enabled;
             let mut key = div()
@@ -4123,7 +4178,7 @@ impl Render for DawApp {
                 .absolute()
                 .left(px(left))
                 .top(px(0.0))
-                .w(px(36.0))
+                .w(px(width))
                 .h(px(58.0))
                 .border_1()
                 .border_color(rgb(BORDER))

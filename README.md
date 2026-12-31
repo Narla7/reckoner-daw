@@ -45,12 +45,16 @@ backend, falls back to ALSA).
   The timeline auto-follows the playhead in **both directions**: forward it pins at
   75% of the visible width, backward (seeking, arrows, Ctrl+-, dragging) it pins at
   15%; scrolling ahead with the wheel still works, scrolling behind snaps back.
-- **MIDI editor:** select an instrument clip and click `midi` in the toolbar to open
-  a piano-roll modal. Click empty grid to add a 0.25 s note at that time/pitch; drag
-  a note body to move it in time and pitch; drag its right edge to resize its
-  length; `Delete`/`Backspace` removes the selected note; `Esc` or `close` closes.
-  Edits autosave and are undoable from the main view. MIDI shortcuts pause while
-  the editor is open.
+- **MIDI editor:** click **`midi editor`** in the toolbar (or press `Ctrl+M`), or
+  double-click an instrument clip on the timeline, to open a piano-roll modal. It
+  uses the selected instrument clip; if none is selected it picks the active
+  instrument track’s clip at the playhead (or its first clip), then any instrument
+  clip in the project. With no instrument clips it shows a “no instrument clip yet”
+  notice explaining how to record one. Click empty grid to add a 0.25 s note at that
+  time/pitch; drag a note body to move it in time and pitch; drag its right edge to
+  resize its length; `Delete`/`Backspace` removes the selected note; `Esc` or
+  `close` closes. Edits autosave and are undoable from the main view. MIDI shortcuts
+  pause while the editor is open.
 - **Recording:** arm an audio track and Record captures the default input (48 kHz
   mono) from the playhead; arm an instrument track and Record captures mouse-piano
   notes. Existing tracks keep playing for overdubs. Recording overwrites the span
@@ -58,7 +62,8 @@ backend, falls back to ALSA).
   on an audio row) is off by default — use headphones.
 - **Instruments:** six pure-Rust synth voices — keys, violin, harmonium, synth, pads,
   glitch. 2–3 sliders each.
-- **Keyboard modes:** `piano` is the two-octave black/white piano at the bottom.
+- **Keyboard modes:** `piano` is a three-octave black/white piano (22 white keys
+  plus black keys, C to C) that fills the full keyboard width.
   `smart keys` shows 22 white keys filling the full keyboard width, covering the
   selected project scale across two physical rows:
   `a s d f g h j k l ; ' \` then `z x c v b n m , . /`. The `zxcv` row continues the
@@ -125,6 +130,7 @@ backend, falls back to ALSA).
 | `=` / `-` | Zoom timeline in / out |
 | `Ctrl+N` | New instrument track (keys) |
 | `Ctrl+Shift+N` | New audio track |
+| `Ctrl+M` | Open the MIDI editor (selected / active / first instrument clip) |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste clip at playhead on active track |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
