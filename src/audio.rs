@@ -1,6 +1,7 @@
-use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle, pan_gains};
+use crate::dsp::{Distortion, GraphicEq, Instrument, Reverb, VinylCrackle, pan_gains};
 use crate::model::{
-    ClipKind, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind, VinylSettings,
+    ClipKind, EqSettings, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind,
+    VinylSettings,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -36,6 +37,7 @@ pub struct TrackPlan {
     pub gain: f32,
     pub pan: f32,
     pub muted: bool,
+    pub eq: EqSettings,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
     pub vinyl: VinylSettings,
@@ -92,6 +94,7 @@ impl PlaybackPlan {
                 gain: t.gain,
                 pan: t.pan,
                 muted: t.muted,
+                eq: t.eq.clone(),
                 dist: t.distortion.clone(),
                 rev: t.reverb.clone(),
                 vinyl: t.vinyl.clone(),
@@ -110,6 +113,7 @@ pub struct LiveTrackSpec {
     pub gain: f32,
     pub pan: f32,
     pub muted: bool,
+    pub eq: EqSettings,
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
     pub vinyl: VinylSettings,
@@ -171,6 +175,7 @@ struct RtTrack {
     gain: f32,
     pan: f32,
     muted: bool,
+    eq: GraphicEq,
     dist: Distortion,
     rev: Reverb,
     vinyl: VinylCrackle,
@@ -206,6 +211,7 @@ impl RtTransport {
                     gain: tp.gain,
                     pan: tp.pan,
                     muted: tp.muted,
+                    eq: GraphicEq::new(tp.eq.clone()),
                     dist: Distortion::new(tp.dist.clone()),
                     rev: Reverb::new(tp.rev.clone()),
                     vinyl: VinylCrackle::new(tp.vinyl.clone()),
@@ -223,6 +229,7 @@ impl RtTransport {
 struct Preview {
     spec: LiveTrackSpec,
     instrument: Option<Instrument>,
+    eq: GraphicEq,
     dist: Distortion,
     rev: Reverb,
     vinyl: VinylCrackle,
@@ -236,6 +243,7 @@ impl Preview {
             inst
         });
         Self {
+            eq: GraphicEq::new(spec.eq.clone()),
             dist: Distortion::new(spec.dist.clone()),
             rev: Reverb::new(spec.rev.clone()),
             vinyl: VinylCrackle::new(spec.vinyl.clone()),
@@ -253,6 +261,7 @@ impl Preview {
             if let (Some(inst), Some((_, p))) = (self.instrument.as_mut(), spec.instrument) {
                 inst.set_params(p);
             }
+            self.eq.set_settings(spec.eq.clone());
             self.dist.set_settings(spec.dist.clone());
             self.rev.set_settings(spec.rev.clone());
             self.vinyl.set_settings(spec.vinyl.clone());
@@ -412,6 +421,7 @@ impl Engine {
                             rt.gain = spec.gain;
                             rt.pan = spec.pan;
                             rt.muted = spec.muted;
+                            rt.eq.set_settings(spec.eq.clone());
                             rt.dist.set_settings(spec.dist.clone());
                             rt.rev.set_settings(spec.rev.clone());
                             rt.vinyl.set_settings(spec.vinyl.clone());
@@ -547,6 +557,7 @@ impl Engine {
                         r[i] += mono[i];
                     }
                 }
+                rt.eq.process(&mut l, &mut r);
                 rt.dist.process(&mut l, &mut r);
                 rt.vinyl.process(&mut l, &mut r);
                 rt.rev.process(&mut l, &mut r);
@@ -575,6 +586,7 @@ impl Engine {
                     l[i] = mono[i];
                     r[i] = mono[i];
                 }
+                p.eq.process(&mut l, &mut r);
                 p.dist.process(&mut l, &mut r);
                 p.vinyl.process(&mut l, &mut r);
                 p.rev.process(&mut l, &mut r);
@@ -752,6 +764,7 @@ mod tests {
             gain: track.gain,
             pan: track.pan,
             muted: track.muted,
+            eq: track.eq.clone(),
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
             vinyl: track.vinyl.clone(),

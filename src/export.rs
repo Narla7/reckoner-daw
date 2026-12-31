@@ -1,4 +1,4 @@
-use crate::dsp::{Distortion, Instrument, Reverb, VinylCrackle, pan_gains};
+use crate::dsp::{Distortion, GraphicEq, Instrument, Reverb, VinylCrackle, pan_gains};
 use crate::model::{ClipKind, TrackKind, SR};
 use crate::model::Project;
 use std::collections::HashMap;
@@ -102,6 +102,8 @@ pub fn render_mix(
                 }
             }
         }
+        let mut eq = GraphicEq::new(t.eq.clone());
+        eq.process(&mut l, &mut r);
         let mut dist = Distortion::new(t.distortion.clone());
         dist.process(&mut l, &mut r);
         let mut vinyl = VinylCrackle::new(t.vinyl.clone());

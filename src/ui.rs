@@ -5,8 +5,8 @@ use crate::audio::{
 use crate::export;
 use crate::import;
 use crate::model::{
-    Clip, ClipKind, InstrumentKind, KeyboardMode, Project, ROOT_NAMES, SR, ScaleKind, Track,
-    TrackId, TrackKind, smart_labels, smart_pitches,
+    Clip, ClipId, ClipKind, EQ_LABELS, InstrumentKind, KeyboardMode, Note, Project, ROOT_NAMES,
+    SR, ScaleKind, Track, TrackId, TrackKind, smart_labels, smart_pitches,
 };
 use crate::storage;
 use gpui::{
@@ -68,6 +68,8 @@ enum SliderTarget {
     Rev(TrackId, usize),
     Vinyl(TrackId, usize),
     Pan(TrackId),
+    EqBand(TrackId, usize),
+    EqLevel(TrackId),
 }
 
 #[derive(Clone)]
@@ -80,6 +82,27 @@ struct RenameState {
 struct Notice {
     title: String,
     detail: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MidiDragKind {
+    Move,
+    Resize,
+}
+
+#[derive(Clone)]
+struct MidiDrag {
+    note: usize,
+    kind: MidiDragKind,
+    grab_frame: f64,
+    orig: Note,
+    undo_pushed: bool,
+}
+
+struct MidiEditor {
+    clip: ClipId,
+    selected: Option<usize>,
+    drag: Option<MidiDrag>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +161,8 @@ pub struct DawApp {
     vdrag: Option<VDrag>,
     rename: Option<RenameState>,
     notice: Option<Notice>,
+    midi: Option<MidiEditor>,
+    midi_origin: Rc<Cell<Point<Pixels>>>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
     tl_size: Rc<Cell<(f32, f32)>>,
     monitor: bool,
@@ -174,6 +199,8 @@ impl DawApp {
             vdrag: None,
             rename: None,
             notice: None,
+            midi: None,
+            midi_origin: Rc::new(Cell::new(Point::default())),
             tl_origin: Rc::new(Cell::new(Point::default())),
             tl_size: Rc::new(Cell::new((0.0, 0.0))),
             monitor: false,
@@ -239,6 +266,7 @@ impl DawApp {
             gain: track.gain,
             pan: track.pan,
             muted: track.muted,
+            eq: track.eq.clone(),
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
             vinyl: track.vinyl.clone(),
@@ -530,6 +558,260 @@ impl DawApp {
             }
             None => self.set_status("select a track to duplicate"),
         }
+    }
+
+    // ------------------------------------------------------------ midi editor
+
+    fn open_midi_editor(&mut self) {
+        if !self.can_edit() {
+            self.set_status("pause or stop before editing notes");
+            return;
+        }
+        let Some(cid) = self.selected else {
+            self.set_status("select an instrument clip first, then press midi");
+            return;
+        };
+        let Some(clip) = self.project.clip(cid) else { return };
+        if clip.is_audio() {
+            self.set_status("midi editor works on instrument clips, not audio clips");
+            return;
+        }
+        self.release_all_notes();
+        self.midi = Some(MidiEditor {
+            clip: cid,
+            selected: None,
+            drag: None,
+        });
+        self.set_status("midi editor · drag note = move · drag right edge = resize · click empty grid = add · del = remove · esc = close");
+    }
+
+    fn close_midi_editor(&mut self) {
+        if self.midi.take().is_some() {
+            self.set_status("midi editor closed");
+        }
+    }
+
+    fn midi_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        clip_id: ClipId,
+        grid_w: f32,
+        grid_h: f32,
+        pitch_lo: i32,
+        pitch_hi: i32,
+    ) {
+        let Some(mut ed) = self.midi.take() else { return };
+        if ed.clip != clip_id {
+            self.midi = Some(ed);
+            return;
+        }
+        let origin = self.midi_origin.get();
+        let lx = ((ev.position.x - origin.x).as_f32()).clamp(0.0, grid_w - 0.001);
+        let ly = ((ev.position.y - origin.y).as_f32()).clamp(0.0, grid_h - 0.001);
+        let Some(clip) = self.project.clip(clip_id).cloned() else {
+            self.midi = Some(ed);
+            return;
+        };
+        let ClipKind::Instrument { notes } = &clip.kind else {
+            self.midi = Some(ed);
+            return;
+        };
+        let dur = clip.dur.max(1);
+        let rows = (pitch_hi - pitch_lo + 1).max(1) as f32;
+        let row_h = grid_h / rows;
+        let row = (ly / row_h).floor() as i32;
+        let pitch = (pitch_hi - row).clamp(pitch_lo, pitch_hi) as u8;
+        let frame = lx as f64 / grid_w as f64 * dur as f64;
+        let mut hit: Option<(usize, MidiDragKind)> = None;
+        for (idx, n) in notes.iter().enumerate().rev() {
+            if n.pitch != pitch {
+                continue;
+            }
+            let x0 = n.start as f32 / dur as f32 * grid_w;
+            let x1 = (n.start + n.len) as f32 / dur as f32 * grid_w;
+            if lx >= x0 - 1.0 && lx <= x1 + 1.0 {
+                let zone = 7.0f32.min((x1 - x0).max(4.0) * 0.5);
+                let kind = if lx >= x1 - zone {
+                    MidiDragKind::Resize
+                } else {
+                    MidiDragKind::Move
+                };
+                hit = Some((idx, kind));
+                break;
+            }
+        }
+        match hit {
+            Some((idx, kind)) => {
+                let orig = notes[idx].clone();
+                ed.selected = Some(idx);
+                ed.drag = Some(MidiDrag {
+                    note: idx,
+                    kind,
+                    grab_frame: frame,
+                    orig,
+                    undo_pushed: false,
+                });
+                self.status = format!(
+                    "midi note {} · {} · drag {}",
+                    note_name(pitch),
+                    fmt_time(notes[idx].len),
+                    if kind == MidiDragKind::Resize { "right edge to resize" } else { "to move time/pitch" }
+                );
+            }
+            None => {
+                let min_len = (SR as u64) / 40; // 25 ms
+                let default_len = (SR as u64) / 4; // 0.25 s
+                if dur >= min_len {
+                    let start = (frame.round() as u64).min(dur - min_len);
+                    let len = default_len.min(dur - start).max(min_len.min(dur - start));
+                    let new_idx = notes.len();
+                    self.snapshot();
+                    if let Some(Clip {
+                        kind: ClipKind::Instrument { notes },
+                        ..
+                    }) = self.project.clip_mut(clip_id)
+                    {
+                        notes.push(Note { pitch, start, len });
+                    }
+                    ed.selected = Some(new_idx);
+                    ed.drag = None;
+                    self.save();
+                    self.status = format!(
+                        "note added · {} at {} · {}",
+                        note_name(pitch),
+                        fmt_time(start),
+                        fmt_time(len)
+                    );
+                }
+            }
+        }
+        self.midi = Some(ed);
+    }
+
+    fn midi_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        clip_id: ClipId,
+        grid_w: f32,
+        grid_h: f32,
+        pitch_lo: i32,
+        pitch_hi: i32,
+    ) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(mut ed) = self.midi.take() else { return };
+        if ed.clip != clip_id {
+            self.midi = Some(ed);
+            return;
+        }
+        let Some(mut drag) = ed.drag.clone() else {
+            self.midi = Some(ed);
+            return;
+        };
+        let Some(clip) = self.project.clip(clip_id).cloned() else {
+            self.midi = Some(ed);
+            return;
+        };
+        let dur = clip.dur.max(1);
+        let origin = self.midi_origin.get();
+        let lx = ((ev.position.x - origin.x).as_f32()).clamp(0.0, grid_w);
+        let ly = ((ev.position.y - origin.y).as_f32()).clamp(0.0, grid_h);
+        let frame = lx as f64 / grid_w as f64 * dur as f64;
+        let rows = (pitch_hi - pitch_lo + 1).max(1) as f32;
+        let row_h = grid_h / rows;
+        let row = (ly / row_h).floor() as i32;
+        let target_pitch = (pitch_hi - row).clamp(pitch_lo, pitch_hi).clamp(0, 127) as u8;
+        let min_len = (SR as u64) / 40;
+        let mut new_note = drag.orig.clone();
+        match drag.kind {
+            MidiDragKind::Resize => {
+                let min_end = drag.orig.start + min_len;
+                let end = (frame.round() as i64).clamp(min_end.min(dur) as i64, dur as i64) as u64;
+                new_note.len = end.saturating_sub(drag.orig.start).max(1);
+            }
+            MidiDragKind::Move => {
+                let delta = frame - drag.grab_frame;
+                let max_start = dur.saturating_sub(drag.orig.len);
+                new_note.start =
+                    ((drag.orig.start as f64 + delta).round() as i64).clamp(0, max_start as i64) as u64;
+                new_note.pitch = target_pitch;
+            }
+        }
+        let changed = new_note.start != drag.orig.start
+            || new_note.len != drag.orig.len
+            || new_note.pitch != drag.orig.pitch;
+        if changed {
+            if !drag.undo_pushed {
+                self.snapshot();
+                drag.undo_pushed = true;
+                ed.drag = Some(drag.clone());
+            }
+            if let Some(Clip {
+                kind: ClipKind::Instrument { notes },
+                ..
+            }) = self.project.clip_mut(clip_id)
+            {
+                if let Some(n) = notes.get_mut(drag.note) {
+                    *n = new_note.clone();
+                }
+            }
+            self.status = format!(
+                "note {} · start {} · length {}",
+                note_name(new_note.pitch),
+                fmt_time(new_note.start),
+                fmt_time(new_note.len)
+            );
+        }
+        self.midi = Some(ed);
+    }
+
+    fn midi_drag_end(&mut self) {
+        let pushed = self
+            .midi
+            .as_mut()
+            .and_then(|ed| ed.drag.take())
+            .map(|d| d.undo_pushed)
+            .unwrap_or(false);
+        if pushed {
+            self.save();
+            self.set_status("midi note updated");
+        }
+    }
+
+    fn midi_delete_selected(&mut self) {
+        let Some(ed) = self.midi.as_mut() else { return };
+        let Some(idx) = ed.selected else {
+            self.status = "click a note first, then delete it".to_string();
+            return;
+        };
+        let cid = ed.clip;
+        let exists = self
+            .project
+            .clip(cid)
+            .and_then(|c| match &c.kind {
+                ClipKind::Instrument { notes } => notes.get(idx).map(|n| note_name(n.pitch)),
+                _ => None,
+            });
+        if exists.is_none() {
+            ed.selected = None;
+            return;
+        }
+        self.snapshot();
+        if let Some(Clip {
+            kind: ClipKind::Instrument { notes },
+            ..
+        }) = self.project.clip_mut(cid)
+        {
+            if idx < notes.len() {
+                notes.remove(idx);
+            }
+        }
+        if let Some(ed) = self.midi.as_mut() {
+            ed.selected = None;
+        }
+        self.save();
+        self.status = "midi note deleted".to_string();
     }
 
     /// Open the desktop file picker, then import each chosen audio file as a
@@ -965,6 +1247,20 @@ impl DawApp {
             return;
         }
 
+        // MIDI editor modal: Esc closes; Delete/Backspace removes the selected
+        // note; all DAW shortcuts pause while it is open.
+        if self.midi.is_some() {
+            if mods.control || mods.platform || mods.alt {
+                return;
+            }
+            if key == "escape" {
+                self.close_midi_editor();
+            } else if (key == "delete" || key == "backspace") && !ev.is_held {
+                self.midi_delete_selected();
+            }
+            return;
+        }
+
         if mods.control {
             if ev.is_held {
                 return;
@@ -1324,6 +1620,22 @@ impl DawApp {
                 }
                 self.push_spec(id, active);
             }
+            SliderTarget::EqBand(id, band) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    if band < 7 {
+                        t.eq.bands[band] = (v * 30.0 - 15.0).clamp(-15.0, 15.0);
+                    }
+                }
+                self.push_spec(id, active);
+            }
+            SliderTarget::EqLevel(id) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    t.eq.level = (v * 24.0 - 12.0).clamp(-12.0, 12.0);
+                }
+                self.push_spec(id, active);
+            }
         }
         self.save();
     }
@@ -1359,6 +1671,12 @@ impl DawApp {
             SliderTarget::Pan(id) => get_track(id)
                 .map(|t| (t.pan.clamp(-1.0, 1.0) + 1.0) * 0.5)
                 .unwrap_or(0.5),
+            SliderTarget::EqBand(id, band) => get_track(id)
+                .map(|t| (t.eq.bands.get(band).copied().unwrap_or(0.0).clamp(-15.0, 15.0) + 15.0) / 30.0)
+                .unwrap_or(0.5),
+            SliderTarget::EqLevel(id) => get_track(id)
+                .map(|t| (t.eq.level.clamp(-12.0, 12.0) + 12.0) / 24.0)
+                .unwrap_or(0.5),
         }
     }
 
@@ -1392,6 +1710,11 @@ impl DawApp {
             SliderTarget::Vinyl(id, _) => {
                 if let Some(t) = self.project.track_mut(id) {
                     t.vinyl.bypass = false;
+                }
+            }
+            SliderTarget::EqBand(id, _) | SliderTarget::EqLevel(id) => {
+                if let Some(t) = self.project.track_mut(id) {
+                    t.eq.bypass = false;
                 }
             }
             _ => {}
@@ -1429,6 +1752,28 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
+    }
+
+    fn toggle_eq(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.eq.bypass = !t.eq.bypass;
+        }
+        self.push_spec(id, active);
+        self.save();
+    }
+
+    fn reset_eq(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.eq = crate::model::EqSettings {
+                bypass: false,
+                ..Default::default()
+            };
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("graphic eq reset to defaults · on");
     }
 
     fn reset_distortion(&mut self, id: TrackId) {
@@ -2162,6 +2507,64 @@ fn paint_vinyl_visual(window: &mut Window, bounds: Bounds<Pixels>, amount: f32, 
     }
 }
 
+/// Piano-roll grid for the MIDI editor modal: pitch rows, time lines, note bars.
+fn paint_midi_roll(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    dur: u64,
+    notes: &[Note],
+    pitch_lo: i32,
+    pitch_hi: i32,
+    selected: Option<usize>,
+) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
+    let rows = (pitch_hi - pitch_lo + 1).max(1) as f32;
+    let row_h = h / rows;
+    for r in 0..rows as usize {
+        let y = oy + r as f32 * row_h;
+        let pitch = pitch_hi - r as i32;
+        let fill = if pitch % 12 == 0 { 0x232527 } else if r % 2 == 0 { 0x1a1c1d } else { 0x151718 };
+        paint_quad_solid(window, ox, y, w, row_h, fill, 1.0, fill, 0.0);
+        paint_quad_solid(window, ox, y + row_h - 1.0, w, 1.0, BORDER, 0.28, BORDER, 0.0);
+    }
+    let dur_max = dur.max(1);
+    let secs = dur_max as f32 / SR as f32;
+    let px_per_sec = w / secs.max(0.01);
+    let step = [0.05f32, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+        .iter()
+        .copied()
+        .find(|s| *s * px_per_sec >= 44.0)
+        .unwrap_or(120.0);
+    let mut t = 0.0f32;
+    while t <= secs + 1e-4 {
+        let x = ox + (t / secs) * w;
+        paint_quad_solid(window, x, oy, 1.0, h, BORDER, 0.30, BORDER, 0.0);
+        t += step;
+    }
+    let nh = (row_h - 2.0).max(2.5);
+    for (idx, n) in notes.iter().enumerate() {
+        let p = n.pitch as i32;
+        if p < pitch_lo || p > pitch_hi {
+            continue;
+        }
+        let x0 = ox + (n.start.min(dur_max) as f32 / dur_max as f32) * w;
+        let x1 = ox + ((n.start + n.len).min(dur_max) as f32 / dur_max as f32) * w;
+        let row = (pitch_hi - p) as f32;
+        let y = oy + row * row_h + (row_h - nh).max(0.0) * 0.5;
+        let sel = selected == Some(idx);
+        if sel {
+            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT, 1.0, FG, 2.0);
+            paint_quad_solid(window, (x1 - 3.0).max(x0), y, 3.0, nh, FG, 0.95, FG, 0.0);
+        } else {
+            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT, 0.55, ACCENT, 1.0);
+        }
+    }
+}
+
 fn drag_field(
     id_key: usize,
     label: &'static str,
@@ -2256,6 +2659,7 @@ fn fx_toggle<F: Fn(&mut DawApp, &mut Context<DawApp>) + 'static>(
 impl Render for DawApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vp_h = window.viewport_size().height.as_f32();
+        let vp_w = window.viewport_size().width.as_f32();
         let state = self.engine_state();
         let running = self.is_running();
         let recording = state == ST_RECORDING;
@@ -2272,6 +2676,7 @@ impl Render for DawApp {
         let has_redo = !self.redo.is_empty();
         let has_sel = self.selected_clip().is_some();
         let sel_is_audio = self.selected_clip().map(|c| c.is_audio()).unwrap_or(false);
+        let sel_is_instrument = self.selected_clip().map(|c| !c.is_audio()).unwrap_or(false);
         let time_txt = fmt_time(playhead);
         let kb_enabled = self.can_play_keyboard() && self.audio.is_some();
         let held = self.held_pitches();
@@ -2422,6 +2827,14 @@ impl Render for DawApp {
                 can_edit && has_sel,
                 cx,
                 |app, _cx| app.delete(),
+            ))
+            .child(button(
+                ("b", 25),
+                "midi",
+                false,
+                can_edit && sel_is_instrument,
+                cx,
+                |app, _cx| app.open_midi_editor(),
             ))
             .child(div().w(px(8.0)))
             .child(button(
@@ -2929,7 +3342,224 @@ impl Render for DawApp {
                     ),
             );
 
-            // distortion — "bl driver" plugin card
+            // graphic eq plugin card (7 vertical bands + level knob)
+            let eq = t.eq.clone();
+            let eq_on = !eq.bypass;
+            let eq_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(fx_toggle((tid as usize) * 4 + 3, eq_on, cx, move |app, _cx| {
+                    app.toggle_eq(tid)
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if eq_on { FG } else { MUTED }))
+                        .child("graphic eq"),
+                )
+                .child(div().flex_1())
+                .child(button(
+                    ("rst_eq", tid as usize),
+                    "reset",
+                    false,
+                    true,
+                    cx,
+                    move |app, _cx| app.reset_eq(tid),
+                ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(MUTED))
+                        .child(if eq_on { "on" } else { "bypass" }),
+                );
+            let mut band_cols: Vec<gpui::AnyElement> = Vec::new();
+            for i in 0..7 {
+                let g = eq.bands[i].clamp(-15.0, 15.0);
+                let v = ((g + 15.0) / 30.0).clamp(0.0, 1.0);
+                let handle_top = (1.0 - v) * (64.0 - 11.0);
+                let col = div()
+                    .id(("eqb", (tid as usize) * 8 + i))
+                    .occlude()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.begin_vdrag(SliderTarget::EqBand(tid, i), ev.position.y.as_f32());
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                        this.drag_vertical(ev);
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            this.end_vdrag();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            this.end_vdrag();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(64.0))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(7.0))
+                                    .h_full()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x0c0d0e))
+                                    .border_1()
+                                    .border_color(rgb(PLUGIN_DIM))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(-6.5))
+                                            .top(px(handle_top))
+                                            .w(px(20.0))
+                                            .h(px(11.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(0x2c2f31))
+                                            .border_1()
+                                            .border_color(rgb(if eq_on { 0x6a645d } else { PLUGIN_DIM }))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(5.0))
+                                                    .top(px(4.0))
+                                                    .w(px(8.0))
+                                                    .h(px(2.0))
+                                                    .bg(rgb(if eq_on { FG } else { MUTED })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(11.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED))
+                            .child(EQ_LABELS[i]),
+                    );
+                band_cols.push(col.into_any_element());
+            }
+            let eq_sliders = div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(1.0))
+                .w_full()
+                .child(
+                    div()
+                        .w(px(22.0))
+                        .h(px(64.0))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .items_end()
+                        .pr(px(3.0))
+                        .text_size(px(7.5))
+                        .text_color(rgb(MUTED))
+                        .child("+15")
+                        .child("0")
+                        .child("-15"),
+                )
+                .children(band_cols);
+            let eq_level = div().w_full().flex().justify_center().child(
+                div()
+                    .id(("eq_lvl", tid as usize))
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.begin_vdrag(SliderTarget::EqLevel(tid), ev.position.y.as_f32());
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                        this.drag_vertical(ev);
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            this.end_vdrag();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            this.end_vdrag();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(15.0))
+                            .bg(rgb(FG))
+                            .border_1()
+                            .border_color(rgb(if eq_on { FG } else { MUTED }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(BG))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED))
+                            .child(format!("level  {:+.1} dB", eq.level)),
+                    ),
+            );
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PLUGIN_BG))
+                    .border_1()
+                    .border_color(rgb(if eq_on { BORDER } else { PLUGIN_DIM }))
+                    .overflow_hidden()
+                    .child(eq_header)
+                    .child(eq_sliders)
+                    .child(eq_level),
+            );
+
+            // distortion plugin card
             let d = t.distortion.clone();
             let d_on = !d.bypass;
             let dist_header = div()
@@ -3833,7 +4463,213 @@ impl Render for DawApp {
                 )
                 .into_any_element()
         });
-        let modal_overlay = rename_overlay.or(notice_overlay);
+        // MIDI editor modal: click empty grid to add, drag a note to move it in
+        // time/pitch, drag its right edge to resize, Delete removes it.
+        let midi_state = self.midi.as_ref().map(|ed| (ed.clip, ed.selected));
+        let midi_overlay: Option<gpui::AnyElement> = if let Some((cid, sel_note)) = midi_state {
+            match self.project.clip(cid).cloned() {
+                Some(clip) => match clip.kind {
+                    ClipKind::Instrument { notes } => {
+                        let track_name = self
+                            .project
+                            .track(clip.track)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        let mut lo_i = 127i32;
+                        let mut hi_i = 0i32;
+                        for n in &notes {
+                            lo_i = lo_i.min(n.pitch as i32);
+                            hi_i = hi_i.max(n.pitch as i32);
+                        }
+                        if notes.is_empty() {
+                            lo_i = 60;
+                            hi_i = 71;
+                        }
+                        let mut lo = (lo_i - 2).max(0);
+                        let mut hi = (hi_i + 2).min(127);
+                        while hi - lo < 11 {
+                            if lo > 0 {
+                                lo -= 1;
+                            } else if hi < 127 {
+                                hi += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let rows = (hi - lo + 1) as usize;
+                        let modal_w = (vp_w - 80.0).clamp(760.0, 1080.0);
+                        let modal_h = (vp_h - 90.0).clamp(470.0, 650.0);
+                        let grid_h = modal_h - 116.0;
+                        let label_w = 46.0f32;
+                        let grid_w = modal_w - 28.0 - label_w;
+                        let row_h = grid_h / rows as f32;
+                        let label_size = (row_h * 0.68).clamp(6.5, 9.0);
+                        let mut pitch_labels: Vec<gpui::AnyElement> = Vec::new();
+                        for r in 0..rows {
+                            let p = hi - r as i32;
+                            pitch_labels.push(
+                                div()
+                                    .h(px(row_h))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .pr(px(5.0))
+                                    .text_size(px(label_size))
+                                    .text_color(rgb(if p % 12 == 0 { FG } else { MUTED }))
+                                    .child(note_name(p as u8))
+                                    .into_any_element(),
+                            );
+                        }
+                        let origin_cell = self.midi_origin.clone();
+                        let origin_pre = origin_cell.clone();
+                        let paint_notes = notes.clone();
+                        let dur = clip.dur.max(1);
+                        let canvas_el = canvas(
+                            move |bounds: Bounds<Pixels>, _w, _cx| {
+                                origin_pre.set(bounds.origin);
+                            },
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                paint_midi_roll(
+                                    window,
+                                    bounds,
+                                    dur,
+                                    &paint_notes,
+                                    lo,
+                                    hi,
+                                    sel_note,
+                                );
+                            },
+                        )
+                        .size_full();
+                        let grid = div()
+                            .id("midi_grid")
+                            .relative()
+                            .w(px(grid_w))
+                            .h(px(grid_h))
+                            .cursor_crosshair()
+                            .occlude()
+                            .child(canvas_el)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.midi_mouse_down(ev, cid, grid_w, grid_h, lo, hi);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+                                this.midi_mouse_move(ev, cid, grid_w, grid_h, lo, hi);
+                                cx.notify();
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                                    this.midi_drag_end();
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                                    this.midi_drag_end();
+                                    cx.notify();
+                                }),
+                            );
+                        let panel = div()
+                            .occlude()
+                            .w(px(modal_w))
+                            .h(px(modal_h))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(PLUGIN_BG))
+                            .border_1()
+                            .border_color(rgb(ACCENT))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .h(px(22.0))
+                                    .child(section_title("midi editor"))
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("{} · {} notes", track_name, notes.len())),
+                                    )
+                                    .child(button(("midi_close", 0), "close", false, true, cx, |app, _cx| {
+                                        app.close_midi_editor()
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .w_full()
+                                    .h(px(grid_h))
+                                    .child(
+                                        div()
+                                            .w(px(label_w))
+                                            .h(px(grid_h))
+                                            .flex()
+                                            .flex_col()
+                                            .overflow_hidden()
+                                            .children(pitch_labels),
+                                    )
+                                    .child(grid),
+                            )
+                            .child(
+                                div()
+                                    .h(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(MUTED))
+                                    .child("drag note = move (time + pitch) · drag right edge = resize · click empty grid = add · del/backspace = delete selected · esc = close"),
+                            );
+                        Some(
+                            div()
+                                .id("midi_backdrop")
+                                .occlude()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(0.0))
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(0x000000).alpha(0.62))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(panel)
+                                .into_any_element(),
+                        )
+                    }
+                    _ => {
+                        self.midi = None;
+                        None
+                    }
+                },
+                None => {
+                    self.midi = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let modal_overlay = rename_overlay.or(notice_overlay).or(midi_overlay);
 
         div()
             .id("daw-root")

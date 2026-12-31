@@ -42,6 +42,15 @@ backend, falls back to ALSA).
   Ctrl+-/Ctrl++) works while stopped, paused **and while playing** — playback
   restarts from the new frame; stop recording before seeking. Structural clip edits
   are disabled while playing or recording; sliders and mute/gain still apply live.
+  The timeline auto-follows the playhead in **both directions**: forward it pins at
+  75% of the visible width, backward (seeking, arrows, Ctrl+-, dragging) it pins at
+  15%; scrolling ahead with the wheel still works, scrolling behind snaps back.
+- **MIDI editor:** select an instrument clip and click `midi` in the toolbar to open
+  a piano-roll modal. Click empty grid to add a 0.25 s note at that time/pitch; drag
+  a note body to move it in time and pitch; drag its right edge to resize its
+  length; `Delete`/`Backspace` removes the selected note; `Esc` or `close` closes.
+  Edits autosave and are undoable from the main view. MIDI shortcuts pause while
+  the editor is open.
 - **Recording:** arm an audio track and Record captures the default input (48 kHz
   mono) from the playhead; arm an instrument track and Record captures mouse-piano
   notes. Existing tracks keep playing for overdubs. Recording overwrites the span
@@ -58,13 +67,13 @@ backend, falls back to ALSA).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain
-  `instrument/input/imported clip → distortion → vinyl → reverb → pan → gain`.
-  The timeline auto-follows the playhead in **both directions**: forward, once it
-  passes 75% of the visible width the view scrolls to keep it pinned there;
-  backward (seeking, arrows, Ctrl+-, dragging), once it passes 15% of the width the
-  view scrolls left to keep it pinned there. Scrolling ahead with the wheel still
-  works; scrolling behind the playhead snaps back on the next tick.
-  All three are custom DSP with bypass, drawn as compact plugin cards in the inspector:
+  `instrument/input/imported clip → graphic eq → distortion → vinyl → reverb → pan → gain`.
+  All four are custom DSP with bypass, drawn as compact plugin cards in the inspector
+  (the inspector scrolls with the mouse wheel when the cards don’t all fit):
+  - **graphic eq**: seven vertical band sliders at 100, 200, 400, 800, 1.6k, 3.2k,
+    6.4k Hz (±15 dB peaking filters) plus a white `Level` knob (overall trim,
+    ±12 dB). Drag any band up/down or the Level knob up/down; the reset button
+    flattens every band and level and turns the EQ on.
   - **distortion**: jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
     and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
@@ -146,5 +155,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 21 headless tests: edits, smart-key scales/spelling, auto-scroll follow, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
+cd ~/Projects/daw && cargo test --release    # 22 headless tests: edits, smart-key scales/spelling, auto-scroll follow, graphic EQ DSP, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
 ```

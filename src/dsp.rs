@@ -1,5 +1,92 @@
-use crate::model::{DistortionSettings, InstrumentKind, ReverbSettings, SR, VinylSettings};
+use crate::model::{
+    DistortionSettings, EQ_FREQS, EqSettings, InstrumentKind, ReverbSettings, SR, VinylSettings,
+};
 use std::f32::consts::{PI, TAU};
+
+// ----------------------------------------------------------------- graphic eq
+
+#[derive(Clone, Copy, Default)]
+struct EqSection {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+}
+
+fn peaking_coeffs(f0: f32, gain_db: f32, q: f32) -> (f32, f32, f32, f32, f32) {
+    if gain_db.abs() < 1e-4 {
+        return (1.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    let a = 10.0f32.powf(gain_db / 40.0);
+    let w0 = TAU * f0 / SR as f32;
+    let alpha = w0.sin() / (2.0 * q);
+    let b0 = 1.0 + alpha * a;
+    let b1 = -2.0 * w0.cos();
+    let b2 = 1.0 - alpha * a;
+    let a0 = 1.0 + alpha / a;
+    let a1 = -2.0 * w0.cos();
+    let a2 = 1.0 - alpha / a;
+    (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+}
+
+/// Seven-band peaking graphic EQ (100 Hz … 6.4 kHz) plus output level trim.
+pub struct GraphicEq {
+    pub settings: EqSettings,
+    sections: [EqSection; 7],
+}
+
+impl GraphicEq {
+    pub fn new(settings: EqSettings) -> Self {
+        let mut eq = Self {
+            settings,
+            sections: [EqSection::default(); 7],
+        };
+        eq.design();
+        eq
+    }
+
+    pub fn set_settings(&mut self, settings: EqSettings) {
+        self.settings = settings;
+        self.design();
+    }
+
+    fn design(&mut self) {
+        for (i, sec) in self.sections.iter_mut().enumerate() {
+            let (b0, b1, b2, a1, a2) =
+                peaking_coeffs(EQ_FREQS[i], self.settings.bands[i].clamp(-15.0, 15.0), 1.4);
+            sec.b0 = b0;
+            sec.b1 = b1;
+            sec.b2 = b2;
+            sec.a1 = a1;
+            sec.a2 = a2;
+        }
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.settings.bypass {
+            return;
+        }
+        let level = 10.0f32.powf(self.settings.level.clamp(-12.0, 12.0) / 20.0);
+        if self.settings.bands.iter().all(|g| g.abs() < 0.005) && (level - 1.0).abs() < 1e-4 {
+            return;
+        }
+        for (ch, buf) in [l, r].into_iter().enumerate() {
+            for x in buf.iter_mut() {
+                let mut v = *x;
+                for sec in self.sections.iter_mut() {
+                    let y = sec.b0 * v + sec.z1[ch];
+                    sec.z1[ch] = sec.b1 * v - sec.a1 * y + sec.z2[ch];
+                    sec.z2[ch] = sec.b2 * v - sec.a2 * y;
+                    v = y;
+                }
+                *x = v * level;
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------- distortion
 
@@ -631,6 +718,46 @@ mod tests {
         d.process(&mut l, &mut r);
         assert!(l.iter().all(|x| x.is_finite() && x.abs() < 10.0));
         assert!(l.iter().zip(&dry).any(|(a, b)| (a - b).abs() > 0.05));
+    }
+
+    #[test]
+    fn graphic_eq_boosts_and_cuts_bands_and_bypass_is_exact() {
+        let dry_sine = |freq: f32| -> Vec<f32> {
+            (0..9600)
+                .map(|i| (TAU * freq * i as f32 / SR as f32).sin() * 0.2)
+                .collect()
+        };
+        let rms = |v: &[f32]| (v[4800..].iter().map(|x| x * x).sum::<f32>() / 4800.0).sqrt();
+        let dry = dry_sine(100.0);
+        let mut eq = GraphicEq::new(EqSettings::default());
+        let mut l = dry.clone();
+        let mut r = dry.clone();
+        eq.process(&mut l, &mut r);
+        assert_eq!(l, dry, "bypass must be bit-exact");
+
+        let run = |gain: f32, level: f32, freq: f32| {
+            let mut s = EqSettings::default();
+            s.bypass = false;
+            s.bands[0] = gain;
+            s.level = level;
+            let mut eq = GraphicEq::new(s);
+            let mut l = dry_sine(freq);
+            let mut r = l.clone();
+            eq.process(&mut l, &mut r);
+            assert!(l.iter().all(|x| x.is_finite()));
+            rms(&l)
+        };
+        let base = rms(&dry);
+        let boost = run(12.0, 0.0, 100.0);
+        let cut = run(-12.0, 0.0, 100.0);
+        assert!(boost > base * 2.5, "boost {boost} base {base}");
+        assert!(cut < base * 0.5, "cut {cut} base {base}");
+        let louder = run(0.0, 6.0, 100.0);
+        assert!((louder / base - 1.995).abs() < 0.08, "level ratio {}", louder / base);
+        // A 100 Hz band cut should barely touch 6.4 kHz content.
+        let high_cut = run(-15.0, 0.0, 6400.0);
+        let high_base = rms(&dry_sine(6400.0));
+        assert!((high_cut / high_base - 1.0).abs() < 0.25, "high ratio {}", high_cut / high_base);
     }
 
     #[test]

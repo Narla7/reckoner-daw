@@ -203,6 +203,28 @@ impl ReverbSettings {
     }
 }
 
+pub const EQ_FREQS: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
+pub const EQ_LABELS: [&str; 7] = ["100", "200", "400", "800", "1.6k", "3.2k", "6.4k"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EqSettings {
+    pub bypass: bool,
+    /// Seven band gains in dB, -15..=+15.
+    pub bands: [f32; 7],
+    /// Overall EQ output level in dB, -12..=+12.
+    pub level: f32,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            bypass: true,
+            bands: [0.0; 7],
+            level: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VinylSettings {
     pub bypass: bool,
@@ -244,6 +266,8 @@ pub struct Track {
     pub reverb: ReverbSettings,
     #[serde(default)]
     pub vinyl: VinylSettings,
+    #[serde(default)]
+    pub eq: EqSettings,
 }
 
 impl Track {
@@ -399,6 +423,7 @@ impl Project {
             distortion: DistortionSettings::default(),
             reverb: ReverbSettings::default(),
             vinyl: VinylSettings::default(),
+            eq: EqSettings::default(),
         });
         self.active = Some(id);
         id
