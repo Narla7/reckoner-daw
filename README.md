@@ -2,6 +2,28 @@
 
 Native Rust + GPUI demo DAW for Reckoner. Mouse + keyboard friendly.
 
+## Screenshots
+
+Main window (gruvbox default) — timeline, inspector, on-screen piano:
+
+![main window](docs/screenshots/main.png)
+
+The five built-in themes, top to bottom: gruvbox, mono, catppuccin, everforest, nord:
+
+![themes](docs/screenshots/themes.png)
+
+MIDI editor piano roll (`midi editor` toolbar button / `Ctrl+M`):
+
+![midi editor](docs/screenshots/midieditor.png)
+
+Built-in import browser (`import` / `Ctrl+I`; no xdg-desktop-portal needed):
+
+![import browser](docs/screenshots/import.png)
+
+Built-in WAV export save browser (`export wav` / `Ctrl+E`):
+
+![export browser](docs/screenshots/export.png)
+
 ## Run
 
 ```sh

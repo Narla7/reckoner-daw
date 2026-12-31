@@ -11,6 +11,9 @@ start with this file + `docs/DECISIONS.md` + `AGENTS.md`.
 - **Verified state:** `cargo test --release` → `38 passed; 0 failed;
   0 ignored`; `cargo build --release` → exit 0; `bash scripts/agents-check.sh` →
   exit 0; working tree clean after commit.
+  - 2026-12-31 (screenshots session): `cargo build --release` re-run → exit 0
+    (10 pre-existing warnings), release binary now matches HEAD; screenshots
+    captured from it. See the README-screenshots ledger row below.
 - **Working app:** single binary `target/release/reckoner-daw`, launched by user
   via `./reckoner-daw.sh`; user must restart the window to load rebuilt binaries.
 - **Product direction (do not drift):** shoegaze-only DAW, native Rust DSP,
@@ -32,6 +35,12 @@ start with this file + `docs/DECISIONS.md` + `AGENTS.md`.
 - **Safe test recipe:** temp `HOME` + `XDG_DATA_HOME`, Xvfb `:99`, X11 backend
   (`env -u WAYLAND_DISPLAY`), kill only processes with `DISPLAY=:99` in environ.
   Never touch `~/.local/share/reckoner-daw/` or the user's live DAW process.
+  - Host update (2026-12-31): Xvfb is NOT installed on this machine. UI probes
+    ran against the real Hyprland desktop instead (Xwayland `:0`, X11 backend,
+    `grim` screenshots, XTest clicks). Toolchain: no system rust — cargo lives
+    at `/tmp/opencode/rust/usr/bin` and needs
+    `LD_LIBRARY_PATH=/tmp/opencode/rust/usr/lib` (ephemeral; reinstall if /tmp
+    is wiped). XTest letter keys were unreliable; mouse clicks always landed.
 
 ## Verified feature ledger
 
@@ -55,6 +64,7 @@ start with this file + `docs/DECISIONS.md` + `AGENTS.md`.
 | Scale autodetect | import-browser toggle (default on), WAV only, major/minor only (never pentatonic), flat labels (`Gb minor`), FFT chroma + K-K + bass prior; notice after import; does not alter project scale | `import::tests::detects_c_major_and_gb_minor...`, `wav_import_pipeline...`; Xvfb two WAVs → `C major`, `Gb minor` | 2026-12-31 |
 | Export | built-in save browser (Music/home start, quick locations, `.wav` listing, editable filename default `reckoner-daw.wav`, auto `.wav`, safe name normalization, two-step overwrite, synchronous write), success/failure notice; no portal | commit `20901fb`; Xvfb Ctrl+E + toolbar, default + typed + overwrite flows; `wav_export_names...`, export tests | 2026-12-31 |
 | Agent infra | `AGENTS.md`, `docs/{ARCHITECTURE,PROGRESS,DECISIONS,AGENT-INFRA}.md` committed; local `.agents` 4 skills + `daw-reviewer` agent + `/verify` `/handoff` commands + `.opencode` links/permissions + link script; meta-test | `bash scripts/agents-check.sh` → `passed: 16 failed: 0`; `bash scripts/agents-link.sh` link + `--copy` fallback; OpenCode discovered project skills (`daw` loaded via skill tool); committed next commit after `20901fb` | 2026-12-31 |
+| README screenshots | 5 screenshots captured from the release binary at HEAD and embedded in `README.md` under "Screenshots": main window, 5-theme montage, MIDI editor, import browser, export save browser. Captured live on the user's Hyprland desktop (no Xvfb installed): isolated instance with temp `HOME`/`XDG_DATA_HOME`, X11/Xwayland backend, seeded demo project (4 tracks/4 clips + generated take), XTest mouse clicks, `grim` grabs; never touched the user's live autosave or process | `docs/screenshots/*.png`; visually verified each (4 tracks · 4 clips, `keys · 41 notes`, `detect scale: on`, `.wav` listing filters the `.mp3`, all 5 palettes distinct) | 2026-12-31 |
 
 ## Verification commands (repeat before claiming done)
 
