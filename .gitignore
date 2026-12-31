@@ -1,1 +1,6 @@
 /target
+
+# Local agent infrastructure — see docs/AGENT-INFRA.md
+.agents/
+.opencode/
+scripts/agents-link.sh

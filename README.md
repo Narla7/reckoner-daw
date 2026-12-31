@@ -232,3 +232,13 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ```sh
 cd ~/Projects/daw && cargo test --release    # 38 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track/track-pitch DSP, WAV major/minor scale detection, dropped-file filtering, safe export names, audio import decoding/resampling, track duplicate/pan/transpose, explicit-path WAV export with new FX, engine/preview transpose, storage
 ```
+
+## Agent docs
+
+- `AGENTS.md` — contract, invariants, skill routing and quickstart for new agent
+  sessions.
+- `docs/ARCHITECTURE.md` — deep module/audio/UI/import/export map.
+- `docs/PROGRESS.md` — verified feature ledger and latest session handoff.
+- `docs/DECISIONS.md` — append-only product/user decisions.
+- `docs/AGENT-INFRA.md` — local `.agents`/`.opencode` brain layout, recovery and
+  meta-test (`bash scripts/agents-check.sh`; local skills/links are gitignored).
