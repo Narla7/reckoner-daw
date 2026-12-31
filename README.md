@@ -146,14 +146,19 @@ backend, falls back to ALSA).
   - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.
-- **Export:** `export wav` (or `Ctrl+E`) opens the desktop **Save** dialog defaulting
-  to `~/Music/reckoner-daw.wav`. The stored file is an offline mixdown to 16-bit
-  stereo 48 kHz WAV including pan, gains, mutes, reverse, instruments, effects and
-  reverb tail. When writing finishes, a modal says **export complete** with the full
-  saved path (or **export failed** with the reason). If the Save dialog itself is
-  unavailable, it falls back to writing a timestamped WAV in `~/Music/` and shows
-  that path. Exporting no longer requires stopping the transport; an empty project
-  gets a clear `nothing to export` notice.
+- **Export:** `export wav` (or `Ctrl+E`) opens a built-in **save browser** — no
+  desktop portal or external dialog needed. It starts in `~/Music` with `home`,
+  `music`, `downloads`, `/` shortcuts, clickable folders, and lists existing `.wav`
+  files (click one to use its name). The filename field defaults to
+  `reckoner-daw.wav`; typing replaces the default name (`.wav` is appended if you
+  omit it), `Backspace` edits the name, `Enter`/`save wav` writes the file, and
+  `Esc`/`cancel` closes. Saving over an existing file needs a second confirmation
+  (`save wav` → `overwrite`). The stored file is an offline mixdown to 16-bit
+  stereo 48 kHz WAV including pan, gains, mutes, reverse, instruments, transpose,
+  effects and reverb/transpose tails. When writing finishes, a modal says **export
+  complete** with the full saved path (or **export failed** with the reason).
+  Exporting does not require stopping the transport; an empty project gets a clear
+  `nothing to export` notice.
 - **Themes:** pick **gruvbox** (default), **mono** (gruvbox monochrome),
   **catppuccin** (mocha), **everforest** (dark) or **nord** from the buttons in the
   top bar. The palette recolors the whole interface, timeline, keyboard, plugin
@@ -187,7 +192,7 @@ backend, falls back to ALSA).
 | `Ctrl+S` | Save project now |
 | `Ctrl+E` | Export WAV |
 | `Ctrl+I` | Open the import file browser |
-| `Enter` / `Esc` / `Backspace` | In the import browser: import selection / cancel / go up a folder |
+| `Enter` / `Esc` / `Backspace` | In the import browser: import selection / cancel / go up a folder. In the export browser: save (or overwrite confirmation) / cancel / edit filename (use the `up` button to change folder) |
 
 Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
@@ -225,5 +230,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 37 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track/track-pitch DSP, WAV major/minor scale detection, dropped-file filtering, audio import decoding/resampling, track duplicate/pan/transpose, explicit-path WAV export with new FX, engine/preview transpose, storage
+cd ~/Projects/daw && cargo test --release    # 38 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track/track-pitch DSP, WAV major/minor scale detection, dropped-file filtering, safe export names, audio import decoding/resampling, track duplicate/pan/transpose, explicit-path WAV export with new FX, engine/preview transpose, storage
 ```

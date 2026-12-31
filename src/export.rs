@@ -191,14 +191,25 @@ pub fn suggested_filename() -> String {
     "reckoner-daw.wav".to_string()
 }
 
-/// Timestamped path in the default export folder, used when the desktop save
-/// dialog is unavailable.
-pub fn timestamped_path() -> PathBuf {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    export_dir().join(format!("reckoner-daw-{secs}.wav"))
+/// Make a typed save name into a safe single `.wav` filename. Path separators
+/// are neutralised so `export_dir.join(name)` can never escape the chosen folder.
+pub fn normalized_wav_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    let base = if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "reckoner-daw"
+    } else {
+        cleaned
+    };
+    if base.to_ascii_lowercase().ends_with(".wav") {
+        base.to_string()
+    } else {
+        format!("{base}.wav")
+    }
 }
 
 /// Render the whole project offline and write it to an explicit path chosen
@@ -228,6 +239,15 @@ mod tests {
         ReverbMode, TrackKind,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn wav_export_names_are_safe_and_end_in_wav() {
+        assert_eq!(normalized_wav_name("my take"), "my take.wav");
+        assert_eq!(normalized_wav_name("  song.WAV  "), "song.WAV");
+        assert_eq!(normalized_wav_name(""), "reckoner-daw.wav");
+        assert_eq!(normalized_wav_name(".."), "reckoner-daw.wav");
+        assert_eq!(normalized_wav_name("../evil"), ".._evil.wav");
+    }
 
     #[test]
     fn wav_roundtrip_header_and_samples() {

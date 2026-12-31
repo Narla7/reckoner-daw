@@ -288,6 +288,12 @@ pub struct DawApp {
     import_dir: PathBuf,
     import_entries: Vec<ImportEntry>,
     import_selected: Vec<PathBuf>,
+    export_open: bool,
+    export_dir: PathBuf,
+    export_entries: Vec<ImportEntry>,
+    export_name: String,
+    export_overwrite: bool,
+    export_replace: bool,
     midi: Option<MidiEditor>,
     midi_origin: Rc<Cell<Point<Pixels>>>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
@@ -340,6 +346,12 @@ impl DawApp {
             import_dir,
             import_entries: Vec::new(),
             import_selected: Vec::new(),
+            export_open: false,
+            export_dir: export::export_dir(),
+            export_entries: Vec::new(),
+            export_name: export::suggested_filename(),
+            export_overwrite: false,
+            export_replace: false,
             midi: None,
             midi_origin: Rc::new(Cell::new(Point::default())),
             tl_origin: Rc::new(Cell::new(Point::default())),
@@ -1415,10 +1427,58 @@ impl DawApp {
         });
     }
 
-    /// Export WAV: open a native Save dialog (defaulting to ~/Music with
-    /// `reckoner-daw.wav`), render offline to the chosen path, then show an
-    /// unmistakable in-app result dialog with the saved path.
-    fn export_audio_dialog(&mut self, cx: &mut Context<Self>) {
+    /// Refresh the built-in export browser's folder + existing `.wav` list.
+    fn export_refresh_dir(&mut self) {
+        let dir = self.export_dir.clone();
+        let mut entries = Vec::new();
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                    else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        entries.push(ImportEntry {
+                            path,
+                            name,
+                            is_dir: true,
+                        });
+                    } else if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+                    {
+                        entries.push(ImportEntry {
+                            path,
+                            name,
+                            is_dir: false,
+                        });
+                    }
+                }
+                entries.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+            }
+            Err(e) => {
+                self.set_status(format!("cannot read {}: {e}", dir.display()));
+            }
+        }
+        self.export_entries = entries;
+    }
+
+    /// Open the built-in save browser (no desktop portal needed).
+    fn open_export_options(&mut self) {
         if self.project.end_frame() == 0 {
             self.notice = Some(Notice {
                 title: "nothing to export".to_string(),
@@ -1426,68 +1486,83 @@ impl DawApp {
             });
             return;
         }
-        let dir = export::export_dir();
-        let suggested = export::suggested_filename();
-        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
-        self.set_status("choose where to save the WAV…");
-        cx.spawn(async move |this, cx| {
-            let result = receiver.await;
-            let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(Ok(Some(mut path))) => {
-                        let has_wav = path
-                            .extension()
-                            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
-                            .unwrap_or(false);
-                        if !has_wav {
-                            path.set_extension("wav");
-                        }
-                        match export::write_project_to(&app.project, &app.takes, &path) {
-                            Ok(()) => {
-                                let shown = path.display().to_string();
-                                app.status = format!("exported → {shown}");
-                                app.notice = Some(Notice {
-                                    title: "export complete".to_string(),
-                                    detail: format!("Saved WAV to:\n{shown}"),
-                                });
-                            }
-                            Err(e) => {
-                                app.status = format!("export failed: {e}");
-                                app.notice = Some(Notice {
-                                    title: "export failed".to_string(),
-                                    detail: e,
-                                });
-                            }
-                        }
-                    }
-                    Ok(Ok(None)) => app.set_status("export cancelled"),
-                    Ok(Err(e)) => app.export_fallback(&format!("save dialog failed: {e}")),
-                    Err(_) => app.set_status("export cancelled"),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if !self.export_dir.is_dir() {
+            self.export_dir = export::export_dir();
+        }
+        if !self.export_dir.is_dir() {
+            self.export_dir = PathBuf::from("/");
+        }
+        if self.export_name.trim().is_empty() {
+            self.export_name = export::suggested_filename();
+        }
+        self.export_open = true;
+        self.export_overwrite = false;
+        self.export_replace = true;
+        self.export_refresh_dir();
+        self.set_status("export · choose folder + file name, then save wav");
     }
 
-    /// If the desktop save picker cannot open, still export (to `~/Music` with
-    /// a timestamped name) and surface the exact path in a modal notice.
-    fn export_fallback(&mut self, why: &str) {
-        let path = export::timestamped_path();
-        match export::write_project_to(&self.project, &self.takes, &path) {
+    fn close_export(&mut self) {
+        self.export_open = false;
+        self.export_overwrite = false;
+        self.export_replace = false;
+        self.set_status("export cancelled");
+    }
+
+    fn export_browse_to(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            self.set_status(format!("not a folder: {}", dir.display()));
+            return;
+        }
+        self.export_dir = dir;
+        self.export_overwrite = false;
+        self.export_replace = false;
+        self.export_refresh_dir();
+    }
+
+    fn export_browse_up(&mut self) {
+        if let Some(parent) = self.export_dir.parent() {
+            let parent = parent.to_path_buf();
+            self.export_browse_to(parent);
+        }
+    }
+
+    fn export_pick_name(&mut self, name: String) {
+        self.export_name = name;
+        self.export_overwrite = false;
+        self.export_replace = false;
+    }
+
+    fn export_confirm(&mut self) {
+        let name = export::normalized_wav_name(&self.export_name);
+        self.export_name = name.clone();
+        let path = self.export_dir.join(&name);
+        if path.exists() && !self.export_overwrite {
+            self.export_overwrite = true;
+            self.set_status(format!(
+                "{} already exists — press save again to overwrite",
+                nice_path(&path)
+            ));
+            return;
+        }
+        let result = export::write_project_to(&self.project, &self.takes, &path);
+        self.export_open = false;
+        self.export_overwrite = false;
+        self.export_replace = false;
+        match result {
             Ok(()) => {
                 let shown = path.display().to_string();
                 self.status = format!("exported → {shown}");
                 self.notice = Some(Notice {
                     title: "export complete".to_string(),
-                    detail: format!("Save dialog unavailable ({why}).\nSaved WAV to:\n{shown}"),
+                    detail: format!("Saved WAV to:\n{shown}"),
                 });
             }
             Err(e) => {
                 self.status = format!("export failed: {e}");
                 self.notice = Some(Notice {
                     title: "export failed".to_string(),
-                    detail: format!("{why}\n{e}"),
+                    detail: e,
                 });
             }
         }
@@ -1623,7 +1698,7 @@ impl DawApp {
         self.select_track(id);
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent) {
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let mods = ks.modifiers;
@@ -1668,6 +1743,56 @@ impl DawApp {
         if self.notice.is_some() {
             if !mods.control && (key == "enter" || key == "escape" || key == "space") {
                 self.notice = None;
+            }
+            return;
+        }
+
+        // Export save browser: modal owns typing/keys while open. Esc cancels,
+        // Enter saves (second Enter confirms overwrite), Backspace edits name.
+        if self.export_open {
+            if mods.control || mods.platform || mods.alt {
+                return;
+            }
+            match key {
+                "escape" => self.close_export(),
+                "enter" => self.export_confirm(),
+                "backspace" => {
+                    if self.export_replace {
+                        self.export_name.clear();
+                        self.export_replace = false;
+                        self.export_overwrite = false;
+                    } else if self.export_name.pop().is_some() {
+                        self.export_overwrite = false;
+                    }
+                }
+                "space" => {
+                    if self.export_replace {
+                        self.export_name.clear();
+                        self.export_replace = false;
+                    }
+                    if self.export_name.chars().count() < 80 {
+                        self.export_name.push(' ');
+                        self.export_overwrite = false;
+                    }
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        if let Some(c) = ch.chars().next() {
+                            if !c.is_control()
+                                && c != '/'
+                                && c != '\\'
+                                && self.export_name.chars().count() < 80
+                            {
+                                if self.export_replace {
+                                    self.export_name.clear();
+                                    self.export_replace = false;
+                                }
+                                self.export_name.push(c);
+                                self.export_overwrite = false;
+                            }
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1730,7 +1855,7 @@ impl DawApp {
                         self.set_status("saved project");
                     }
                 }
-                ("e", _) => self.export_audio_dialog(cx),
+                ("e", _) => self.open_export_options(),
                 ("i", _) => self.open_import_options(),
                 ("m", _) => self.open_midi_editor(),
                 ("-", _) | ("_", _) => self.seek(0),
@@ -3406,7 +3531,7 @@ impl Render for DawApp {
                 false,
                 self.project.end_frame() > 0,
                 cx,
-                |app, cx| app.export_audio_dialog(cx),
+                |app, _cx| app.open_export_options(),
             ));
         let _ = &mut top;
 
@@ -5712,6 +5837,308 @@ impl Render for DawApp {
         } else {
             None
         };
+        let export_overlay: Option<gpui::AnyElement> = if self.export_open {
+            let exp_dir = self.export_dir.clone();
+            let exp_entries = self.export_entries.clone();
+            let exp_name = self.export_name.clone();
+            let final_name = export::normalized_wav_name(&exp_name);
+            let target = exp_dir.join(&final_name);
+            let exists = target.exists();
+            let overwrite = self.export_overwrite;
+            let exp_w = (vp_w - 48.0).clamp(360.0, 640.0);
+            let exp_h = (vp_h - 96.0).clamp(340.0, 540.0);
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let mut exp_locs: Vec<gpui::AnyElement> = Vec::new();
+            for (li, (label, path)) in [
+                ("home", home.clone()),
+                ("music", home.join("Music")),
+                ("downloads", home.join("Downloads")),
+                ("/", PathBuf::from("/")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !path.is_dir() {
+                    continue;
+                }
+                exp_locs.push(
+                    button(
+                        ("exp_loc", li),
+                        label,
+                        exp_dir == path,
+                        true,
+                        cx,
+                        move |app, _cx| app.export_browse_to(path.clone()),
+                    )
+                    .into_any_element(),
+                );
+            }
+            let has_parent = exp_dir.parent().is_some();
+            let mut exp_rows: Vec<gpui::AnyElement> = Vec::new();
+            for (idx, ent) in exp_entries.iter().enumerate() {
+                let path = ent.path.clone();
+                let file_name = ent.name.clone();
+                let is_dir = ent.is_dir;
+                let selected_file =
+                    !is_dir && file_name.eq_ignore_ascii_case(&final_name);
+                let marker = if is_dir { "dir" } else { "wav" };
+                let row = div()
+                    .id(("exp_row", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgb(if selected_file { HOVER() } else { PLUGIN_BG() }))
+                    .hover(|s| s.bg(rgb(HOVER())))
+                    .text_size(px(10.5))
+                    .text_color(rgb(if is_dir {
+                        ACCENT()
+                    } else if selected_file {
+                        FG()
+                    } else {
+                        MUTED()
+                    }))
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .flex_none()
+                            .text_color(rgb(if is_dir { ACCENT() } else { MUTED() }))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED()))
+                            .child(if is_dir {
+                                "open"
+                            } else if selected_file {
+                                "target"
+                            } else {
+                                ""
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                        if is_dir {
+                            this.export_browse_to(path.clone());
+                        } else {
+                            this.export_pick_name(file_name.clone());
+                        }
+                        cx.notify();
+                    }));
+                exp_rows.push(row.into_any_element());
+            }
+            if exp_rows.is_empty() {
+                exp_rows.push(
+                    div()
+                        .p(px(10.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED()))
+                        .child("no folders or .wav files here")
+                        .into_any_element(),
+                );
+            }
+            let exp_list = div()
+                .id("export_list")
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .w_full()
+                        .children(exp_rows),
+                );
+            let exp_path_txt = nice_path(&exp_dir);
+            let info = if exists && overwrite {
+                "file exists — press overwrite to replace it".to_string()
+            } else if exists {
+                "file exists — press save again to overwrite".to_string()
+            } else if final_name != exp_name.trim() {
+                format!("will save as {final_name}")
+            } else {
+                String::new()
+            };
+            let info_color = if exists { RED() } else { MUTED() };
+            let save_label = if exists && overwrite {
+                "overwrite".to_string()
+            } else {
+                "save wav".to_string()
+            };
+            Some(
+                div()
+                    .id("export_backdrop")
+                    .occlude()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x000000).alpha(0.62))
+                    .child(
+                        div()
+                            .occlude()
+                            .w(px(exp_w))
+                            .h(px(exp_h))
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(PLUGIN_BG()))
+                            .border_1()
+                            .border_color(rgb(ACCENT()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(ACCENT()))
+                                            .child("export wav"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(MUTED()))
+                                            .child("click folders · type to rename · Enter saves · Esc cancels"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .w_full()
+                                    .child(button(
+                                        ("exp_up", 0),
+                                        "up",
+                                        false,
+                                        has_parent,
+                                        cx,
+                                        |app, _cx| app.export_browse_up(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(FG()))
+                                            .child(exp_path_txt),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .w_full()
+                                    .children(exp_locs),
+                            )
+                            .child(exp_list)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(MUTED()))
+                                            .child("file name"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("exp_name_field")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(24.0))
+                                            .px(px(6.0))
+                                            .bg(rgb(ROW()))
+                                            .border_1()
+                                            .border_color(rgb(ACCENT()))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(if exp_name.is_empty() { MUTED() } else { FG() }))
+                                            .child(if exp_name.is_empty() {
+                                                "reckoner-daw.wav".to_string()
+                                            } else {
+                                                exp_name.clone()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(info_color))
+                                            .child(info),
+                                    )
+                                    .child(button(
+                                        ("exp_cancel", 0),
+                                        "cancel",
+                                        false,
+                                        true,
+                                        cx,
+                                        |app, _cx| app.close_export(),
+                                    ))
+                                    .child(button(
+                                        ("exp_save", 0),
+                                        save_label,
+                                        true,
+                                        true,
+                                        cx,
+                                        |app, _cx| app.export_confirm(),
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         // MIDI editor modal: click empty grid to add, drag a note to move it in
         // time/pitch, drag its right edge to resize, Delete removes it.
         let midi_state = self.midi.as_ref().map(|ed| (ed.clip, ed.selected));
@@ -5921,6 +6348,7 @@ impl Render for DawApp {
         let modal_overlay = rename_overlay
             .or(notice_overlay)
             .or(import_overlay)
+            .or(export_overlay)
             .or(midi_overlay);
 
         div()
@@ -5940,7 +6368,7 @@ impl Render for DawApp {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                this.on_key_down(ev, cx);
+                this.on_key_down(ev);
                 cx.notify();
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _window, cx| {
