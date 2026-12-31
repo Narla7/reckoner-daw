@@ -6,7 +6,7 @@ use crate::export;
 use crate::import;
 use crate::model::{
     Clip, ClipId, ClipKind, EQ_LABELS, InstrumentKind, KeyboardMode, Note, Project, ROOT_NAMES,
-    SR, ScaleKind, Track, TrackId, TrackKind, smart_labels, smart_pitches,
+    SR, ScaleKind, Track, TrackId, TrackKind, smart_key_labels, smart_key_pitches,
 };
 use crate::storage;
 use gpui::{
@@ -43,14 +43,20 @@ const HANDLE_W: f32 = 7.0;
 const MIN_CLIP_FRAMES: u64 = (SR as u64) / 20; // 50 ms
 const PEAK_BUCKET: usize = 512;
 const WHITE_W: f32 = 62.0; // regular piano: 14 white keys = 868px
-const SMART_W: f32 = 72.0; // smart keys: 12 white keys = 864px
 const KEY_H: f32 = 96.0;
 const KEYBOARD_H: f32 = 176.0;
 const FONT: &str = "JetBrains Mono";
 
-/// Physical keys (and their shifted punctuation variants) for smart keys.
-const SMART_KEYS: [&str; 12] = ["a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "\\"];
-const SMART_KEYS_SHIFTED: [&str; 12] = ["a", "s", "d", "f", "g", "h", "j", "k", "l", ":", "\"", "|"];
+/// Physical keys (and their shifted punctuation variants) for smart keys:
+/// two rows continuing the selected scale across 22 white keys.
+const SMART_KEYS: [&str; 22] = [
+    "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "\\", "z", "x", "c", "v", "b", "n",
+    "m", ",", ".", "/",
+];
+const SMART_KEYS_SHIFTED: [&str; 22] = [
+    "a", "s", "d", "f", "g", "h", "j", "k", "l", ":", "\"", "|", "z", "x", "c", "v", "b", "n",
+    "m", "<", ">", "?",
+];
 
 fn smart_key_index(key: &str) -> Option<usize> {
     SMART_KEYS
@@ -1138,11 +1144,14 @@ impl DawApp {
         }
         self.release_all_notes();
         self.project.keyboard_mode = mode;
+        if mode == KeyboardMode::Smart {
+            self.piano_octave = self.piano_octave.min(60);
+        }
         self.save();
         self.set_status(match mode {
             KeyboardMode::Piano => "keyboard mode: piano — has black and white keys",
             KeyboardMode::Smart => {
-                "keyboard mode: smart keys — press a s d f g h j k l ; ' \\ · shift+s splits"
+                "keyboard mode: smart keys — a s d f g h j k l ; ' \\ + z x c v b n m , . / · shift+s splits"
             }
         });
     }
@@ -1175,7 +1184,8 @@ impl DawApp {
 
     fn change_octave(&mut self, delta: i32) {
         self.release_all_notes();
-        self.piano_octave = (self.piano_octave + delta).clamp(24, 84);
+        let top = if self.project.keyboard_mode == KeyboardMode::Smart { 60 } else { 84 };
+        self.piano_octave = (self.piano_octave + delta).clamp(24, top);
         self.set_status(format!("octave {}", octave_from(self.piano_octave)));
     }
 
@@ -1310,10 +1320,11 @@ impl DawApp {
         // second scale note here, so split stays available on Shift+S.
         if self.project.keyboard_mode == KeyboardMode::Smart && !mods.shift {
             if let Some(idx) = smart_key_index(key) {
-                let pitches = smart_pitches(
+                let pitches = smart_key_pitches(
                     self.piano_octave,
                     self.project.scale_root,
                     self.project.scale,
+                    SMART_KEYS.len(),
                 );
                 self.key_note_on(SMART_KEYS[idx], pitches[idx]);
                 return;
@@ -2684,8 +2695,8 @@ impl Render for DawApp {
         let keyboard_mode = self.project.keyboard_mode;
         let scale_root = (self.project.scale_root % 12) as u8;
         let scale = self.project.scale;
-        let smart_pitch_list = smart_pitches(octave, scale_root, scale);
-        let smart_label_list = smart_labels(scale_root, scale);
+        let smart_pitch_list = smart_key_pitches(octave, scale_root, scale, SMART_KEYS.len());
+        let smart_label_list = smart_key_labels(scale_root, scale, SMART_KEYS.len());
 
         // ---- top row: title + transport + master + export
         let mut top = div()
@@ -4030,16 +4041,19 @@ impl Render for DawApp {
             }
             kb_width = 14.0 * WHITE_W - 1.0;
         } else {
-            for i in 0..12 {
+            // Smart keys fill the whole keyboard row: 22 white keys across the
+            // available width, continuing the scale through both physical rows.
+            let smart_w = ((vp_w - 24.0).max(440.0)) / SMART_KEYS.len() as f32;
+            for i in 0..SMART_KEYS.len() {
                 white_specs.push((
                     smart_pitch_list[i],
                     smart_label_list[i].clone(),
                     SMART_KEYS[i].to_string(),
-                    i as f32 * SMART_W,
-                    SMART_W - 1.0,
+                    i as f32 * smart_w,
+                    smart_w - 1.0,
                 ));
             }
-            kb_width = 12.0 * SMART_W - 1.0;
+            kb_width = smart_w * SMART_KEYS.len() as f32 - 1.0;
         }
 
         let mut white_keys: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
@@ -4157,7 +4171,7 @@ impl Render for DawApp {
             None => "no track".to_string(),
         };
         let hint_plain = if keyboard_mode == KeyboardMode::Smart {
-            "a s d f g h j k l ; ' \\ play · shift+s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · wheel scroll"
+            "a s d f g h j k l ; ' \\  z x c v b n m , . / play scale · shift+s split · space play · r rec · del delete · arrows seek · m mute · = - zoom · wheel scroll"
         } else {
             "s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · home/end · wheel scroll"
         };

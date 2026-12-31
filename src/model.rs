@@ -136,21 +136,38 @@ pub fn scale_note_label(root: u8, scale: ScaleKind, degree: usize) -> String {
     name
 }
 
-/// The 12 notes for smart keys, starting on the selected root in the given
-/// C-based octave (48 = C3) and walking the scale across octaves.
-pub fn smart_pitches(base_c: i32, root: u8, scale: ScaleKind) -> [u8; 12] {
+/// Any number of consecutive smart-key notes, starting on the selected root
+/// in the given C-based octave (48 = C3) and walking the scale across octaves.
+pub fn smart_key_pitches(base_c: i32, root: u8, scale: ScaleKind, count: usize) -> Vec<u8> {
     let intervals = scale.intervals();
     let n = intervals.len();
-    std::array::from_fn(|i| {
-        let v = base_c + (root % 12) as i32 + (i / n) as i32 * 12 + intervals[i % n];
-        v.clamp(0, 127) as u8
-    })
+    (0..count)
+        .map(|i| {
+            let v = base_c + (root % 12) as i32 + (i / n) as i32 * 12 + intervals[i % n];
+            v.clamp(0, 127) as u8
+        })
+        .collect()
 }
 
-/// 12 note labels (with octave repetition) matching [`smart_pitches`].
-pub fn smart_labels(root: u8, scale: ScaleKind) -> [String; 12] {
+/// Note labels matching [`smart_key_pitches`].
+pub fn smart_key_labels(root: u8, scale: ScaleKind, count: usize) -> Vec<String> {
     let n = scale.intervals().len();
-    std::array::from_fn(|i| scale_note_label(root, scale, i % n))
+    (0..count)
+        .map(|i| scale_note_label(root, scale, i % n))
+        .collect()
+}
+
+/// The original 12-note smart-key set (kept for callers/tests that want one
+/// physical keyboard row).
+pub fn smart_pitches(base_c: i32, root: u8, scale: ScaleKind) -> [u8; 12] {
+    let v = smart_key_pitches(base_c, root, scale, 12);
+    std::array::from_fn(|i| v[i])
+}
+
+/// 12 note labels matching [`smart_pitches`].
+pub fn smart_labels(root: u8, scale: ScaleKind) -> [String; 12] {
+    let v = smart_key_labels(root, scale, 12);
+    std::array::from_fn(|i| v[i].clone())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -842,6 +859,17 @@ mod tests {
         let c_pent = smart_pitches(48, 0, ScaleKind::Pentatonic);
         assert_eq!(c_pent, [48, 50, 52, 55, 57, 60, 62, 64, 67, 69, 72, 74]);
         assert_eq!(names(0, ScaleKind::Pentatonic)[..8].join(" "), "C D E G A C D E");
+
+        // The extra ZXCV row continues the scale seamlessly for 22 total keys.
+        let all = smart_key_pitches(48, 0, ScaleKind::Major, 22);
+        assert_eq!(
+            &all[..],
+            &[48, 50, 52, 53, 55, 57, 59, 60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 83, 84]
+        );
+        let all_names = smart_key_labels(0, ScaleKind::Major, 22);
+        assert_eq!(all_names[12..].join(" "), "A B C D E F G A B C");
+        let g = smart_key_pitches(48, 7, ScaleKind::Major, 22);
+        assert_eq!(&g[12..], &[76, 78, 79, 81, 83, 84, 86, 88, 90, 91]); // E F# G A B C D E F# G
     }
 
     #[test]

@@ -59,9 +59,12 @@ backend, falls back to ALSA).
 - **Instruments:** six pure-Rust synth voices — keys, violin, harmonium, synth, pads,
   glitch. 2–3 sliders each.
 - **Keyboard modes:** `piano` is the two-octave black/white piano at the bottom.
-  `smart keys` shows only 12 white keys covering the selected project scale, with the
-  computer keys `a s d f g h j k l ; ' \` mapped in order to those 12 notes. Smart keys
-  are polyphonic and mouse-playable too.
+  `smart keys` shows 22 white keys filling the full keyboard width, covering the
+  selected project scale across two physical rows:
+  `a s d f g h j k l ; ' \` then `z x c v b n m , . /`. The `zxcv` row continues the
+  scale seamlessly (e.g. C major after `… G` continues `A B C D E F G A B C`; G major
+  after `… D` continues `E F# G A B C D E F# G`). Smart keys are polyphonic and
+  mouse-playable too; octave is capped at C4 so all 22 notes stay in MIDI range.
 - **Scales:** choose key (C, Db, D, Eb, E, F, Gb, G, Ab, A, Bb, B) and scale type:
   `major`, `minor` (natural minor) or `pentatonic` (major pentatonic: 1 2 3 5 6).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
@@ -107,7 +110,7 @@ backend, falls back to ALSA).
 
 | Keys | Action |
 |---|---|
-| `a s d f g h j k l ; ' \` | Play the 12 scale notes in **smart keys** mode (plain keys only; polyphonic) |
+| `a s d f g h j k l ; ' \` then `z x c v b n m , . /` | Play the 22 scale notes in **smart keys** mode (plain keys only; polyphonic) |
 | `S` | Split selected clip at the playhead (piano mode) |
 | `Shift+S` | Split in either mode — this is the split shortcut while smart keys are active, since plain `S` is the second scale note |
 | `Delete` / `Backspace` | Delete selected clip |
