@@ -1,6 +1,6 @@
 # Reckoner DAW
 
-Native Rust + GPUI demo DAW for Reckoner. Mouse + keyboard friendly.
+Reckoner is a demo DAW built in Rust with GPUI. Mouse + keyboard friendly.
 
 ## Screenshots
 
