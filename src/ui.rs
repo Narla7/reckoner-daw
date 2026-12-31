@@ -76,6 +76,12 @@ struct RenameState {
     text: String,
 }
 
+#[derive(Clone)]
+struct Notice {
+    title: String,
+    detail: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DragMode {
     Move,
@@ -131,6 +137,7 @@ pub struct DawApp {
     playhead_drag: bool,
     vdrag: Option<VDrag>,
     rename: Option<RenameState>,
+    notice: Option<Notice>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
     tl_size: Rc<Cell<(f32, f32)>>,
     monitor: bool,
@@ -166,6 +173,7 @@ impl DawApp {
             playhead_drag: false,
             vdrag: None,
             rename: None,
+            notice: None,
             tl_origin: Rc::new(Cell::new(Point::default())),
             tl_size: Rc::new(Cell::new((0.0, 0.0))),
             monitor: false,
@@ -715,14 +723,81 @@ impl DawApp {
         });
     }
 
-    fn export(&mut self) {
-        if self.is_running() {
-            self.set_status("stop the transport before exporting");
+    /// Export WAV: open a native Save dialog (defaulting to ~/Music with
+    /// `reckoner-daw.wav`), render offline to the chosen path, then show an
+    /// unmistakable in-app result dialog with the saved path.
+    fn export_audio_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.project.end_frame() == 0 {
+            self.notice = Some(Notice {
+                title: "nothing to export".to_string(),
+                detail: "Record audio, record an instrument, or import a file first.".to_string(),
+            });
             return;
         }
-        match export::export_project(&self.project, &self.takes) {
-            Ok(path) => self.set_status(format!("exported → {}", path.display())),
-            Err(e) => self.set_status(format!("export failed: {e}")),
+        let dir = export::export_dir();
+        let suggested = export::suggested_filename();
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        self.set_status("choose where to save the WAV…");
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(Ok(Some(mut path))) => {
+                        let has_wav = path
+                            .extension()
+                            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("wav"))
+                            .unwrap_or(false);
+                        if !has_wav {
+                            path.set_extension("wav");
+                        }
+                        match export::write_project_to(&app.project, &app.takes, &path) {
+                            Ok(()) => {
+                                let shown = path.display().to_string();
+                                app.status = format!("exported → {shown}");
+                                app.notice = Some(Notice {
+                                    title: "export complete".to_string(),
+                                    detail: format!("Saved WAV to:\n{shown}"),
+                                });
+                            }
+                            Err(e) => {
+                                app.status = format!("export failed: {e}");
+                                app.notice = Some(Notice {
+                                    title: "export failed".to_string(),
+                                    detail: e,
+                                });
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => app.set_status("export cancelled"),
+                    Ok(Err(e)) => app.export_fallback(&format!("save dialog failed: {e}")),
+                    Err(_) => app.set_status("export cancelled"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// If the desktop save picker cannot open, still export (to `~/Music` with
+    /// a timestamped name) and surface the exact path in a modal notice.
+    fn export_fallback(&mut self, why: &str) {
+        let path = export::timestamped_path();
+        match export::write_project_to(&self.project, &self.takes, &path) {
+            Ok(()) => {
+                let shown = path.display().to_string();
+                self.status = format!("exported → {shown}");
+                self.notice = Some(Notice {
+                    title: "export complete".to_string(),
+                    detail: format!("Save dialog unavailable ({why}).\nSaved WAV to:\n{shown}"),
+                });
+            }
+            Err(e) => {
+                self.status = format!("export failed: {e}");
+                self.notice = Some(Notice {
+                    title: "export failed".to_string(),
+                    detail: format!("{why}\n{e}"),
+                });
+            }
         }
     }
 
@@ -882,6 +957,15 @@ impl DawApp {
             return;
         }
 
+        // A result notice (export complete / failed) swallows keys until
+        // dismissed; Enter, Esc or Space closes it.
+        if self.notice.is_some() {
+            if !mods.control && (key == "enter" || key == "escape" || key == "space") {
+                self.notice = None;
+            }
+            return;
+        }
+
         if mods.control {
             if ev.is_held {
                 return;
@@ -912,7 +996,7 @@ impl DawApp {
                         self.set_status("saved project");
                     }
                 }
-                ("e", _) => self.export(),
+                ("e", _) => self.export_audio_dialog(cx),
                 ("i", _) => self.import_audio_dialog(cx),
                 _ => {}
             }
@@ -2246,9 +2330,9 @@ impl Render for DawApp {
                 ("b", 4),
                 "export wav",
                 false,
-                !running && self.project.end_frame() > 0,
+                self.project.end_frame() > 0,
                 cx,
-                |app, _cx| app.export(),
+                |app, cx| app.export_audio_dialog(cx),
             ));
         let _ = &mut top;
 
@@ -3660,6 +3744,69 @@ impl Render for DawApp {
                 .into_any_element()
         });
 
+        let notice_overlay: Option<gpui::AnyElement> = self.notice.as_ref().map(|n| {
+            let title = n.title.clone();
+            let detail = n.detail.clone();
+            let is_error = title.to_lowercase().contains("fail") || title.to_lowercase().contains("nothing");
+            div()
+                .id("notice_backdrop")
+                .occlude()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).alpha(0.62))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                        this.notice = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .occlude()
+                        .w(px(440.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(11.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(PLUGIN_BG))
+                        .border_1()
+                        .border_color(rgb(if is_error { RED } else { ACCENT }))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if is_error { RED } else { ACCENT }))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(FG))
+                                .child(detail),
+                        )
+                        .child(
+                            div().flex().flex_row().justify_end().child(button(
+                                ("notice_ok", 0),
+                                "ok",
+                                true,
+                                true,
+                                cx,
+                                |app, _cx| app.notice = None,
+                            )),
+                        ),
+                )
+                .into_any_element()
+        });
+        let modal_overlay = rename_overlay.or(notice_overlay);
+
         div()
             .id("daw-root")
             .relative()
@@ -3689,7 +3836,7 @@ impl Render for DawApp {
             .child(workspace)
             .child(keyboard)
             .child(status)
-            .when_some(rename_overlay, |d, overlay| d.child(overlay))
+            .when_some(modal_overlay, |d, overlay| d.child(overlay))
     }
 }
 

@@ -155,25 +155,44 @@ fn to_i16(x: f32) -> i16 {
     (x * 32767.0).round() as i16
 }
 
-pub fn export_project(
-    project: &Project,
-    takes: &HashMap<u64, Arc<Vec<f32>>>,
-) -> Result<PathBuf, String> {
-    let end = project.end_frame();
-    if end == 0 {
-        return Err("nothing to export".to_string());
-    }
-    let (l, r) = render_mix(project, takes, project.master_gain);
+/// Starting folder for the export save dialog (`~/Music` when it exists).
+pub fn export_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let music = home.join("Music");
-    let dir = if music.is_dir() { music } else { home };
+    if music.is_dir() { music } else { home }
+}
+
+pub fn suggested_filename() -> String {
+    "reckoner-daw.wav".to_string()
+}
+
+/// Timestamped path in the default export folder, used when the desktop save
+/// dialog is unavailable.
+pub fn timestamped_path() -> PathBuf {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("reckoner-daw-{secs}.wav"));
-    write_wav(&path, &l, &r, SR).map_err(|e| format!("write wav: {e}"))?;
-    Ok(path)
+    export_dir().join(format!("reckoner-daw-{secs}.wav"))
+}
+
+/// Render the whole project offline and write it to an explicit path chosen
+/// by the user (the save picker already handles overwrite confirmation).
+pub fn write_project_to(
+    project: &Project,
+    takes: &HashMap<u64, Arc<Vec<f32>>>,
+    path: &Path,
+) -> Result<(), String> {
+    if project.end_frame() == 0 {
+        return Err("nothing to export — record or import something first".to_string());
+    }
+    let (l, r) = render_mix(project, takes, project.master_gain);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create folder: {e}"))?;
+        }
+    }
+    write_wav(path, &l, &r, SR).map_err(|e| format!("write wav: {e}"))
 }
 
 #[cfg(test)]
@@ -199,6 +218,33 @@ mod tests {
         let first = i16::from_le_bytes([bytes[44], bytes[45]]);
         assert_eq!(first, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_wav_to_explicit_path_creating_parent_dirs() {
+        let mut p = Project::default();
+        let t = &mut p.tracks[0];
+        t.vinyl.bypass = false;
+        t.vinyl.amount = 0.5;
+        p.clips.push(Clip {
+            id: 80,
+            track: p.tracks[0].id,
+            start: 0,
+            dur: 4800,
+            kind: CK::Audio { take: 1, src_start: 0, reversed: false },
+        });
+        let mut takes = HashMap::new();
+        takes.insert(1u64, Arc::new(vec![0.2f32; 4800]));
+        let dir = std::env::temp_dir().join(format!("daw-export-test-{}", std::process::id()));
+        let path = dir.join("nested/out.wav");
+        let _ = std::fs::remove_dir_all(&dir);
+        write_project_to(&p, &takes, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert!(bytes.len() > 44, "no audio data written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(write_project_to(&Project::default(), &takes, &path).is_err());
     }
 
     #[test]

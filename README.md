@@ -82,9 +82,14 @@ backend, falls back to ALSA).
   - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.
-- **Export:** offline mixdown to 16-bit stereo 48 kHz WAV in `~/Music/` (or `$HOME`),
-  including gains, mutes, reverse, instruments, effects and reverb tail. Path is shown
-  in the bottom status bar.
+- **Export:** `export wav` (or `Ctrl+E`) opens the desktop **Save** dialog defaulting
+  to `~/Music/reckoner-daw.wav`. The stored file is an offline mixdown to 16-bit
+  stereo 48 kHz WAV including pan, gains, mutes, reverse, instruments, effects and
+  reverb tail. When writing finishes, a modal says **export complete** with the full
+  saved path (or **export failed** with the reason). If the Save dialog itself is
+  unavailable, it falls back to writing a timestamped WAV in `~/Music/` and shows
+  that path. Exporting no longer requires stopping the transport; an empty project
+  gets a clear `nothing to export` notice.
 - **Autosave:** one project under `${XDG_DATA_HOME:-~/.local/share}/reckoner-daw/`;
   restored on next launch.
 
@@ -138,5 +143,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 20 headless tests: edits, smart-key scales/spelling, auto-scroll follow, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, engine, export, storage
+cd ~/Projects/daw && cargo test --release    # 21 headless tests: edits, smart-key scales/spelling, auto-scroll follow, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
 ```
