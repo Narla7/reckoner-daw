@@ -1,4 +1,6 @@
-use crate::dsp::{Distortion, GraphicEq, Instrument, Reverb, VinylCrackle, pan_gains};
+use crate::dsp::{
+    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, VinylCrackle, pan_gains,
+};
 use crate::model::{ClipKind, TrackKind, SR};
 use crate::model::Project;
 use std::collections::HashMap;
@@ -18,7 +20,7 @@ pub fn render_mix(
         .tracks
         .iter()
         .filter(|t| !t.muted)
-        .map(|t| t.reverb.tail_seconds())
+        .map(|t| t.double.tail_seconds() + t.reverb.tail_seconds())
         .fold(0.0f32, f32::max);
     let tail_frames = (tail_secs * SR as f32).ceil() as u64;
     let total = if end == 0 { 0 } else { (end + tail_frames) as usize };
@@ -102,14 +104,18 @@ pub fn render_mix(
                 }
             }
         }
+        let mut double = DoubleTrack::new(t.double.clone());
+        double.process(&mut l, &mut r);
         let mut eq = GraphicEq::new(t.eq.clone());
         eq.process(&mut l, &mut r);
         let mut dist = Distortion::new(t.distortion.clone());
         dist.process(&mut l, &mut r);
-        let mut vinyl = VinylCrackle::new(t.vinyl.clone());
-        vinyl.process(&mut l, &mut r);
+        let mut modulation = Modulation::new(t.modulation.clone());
+        modulation.process(&mut l, &mut r);
         let mut rev = Reverb::new(t.reverb.clone());
         rev.process(&mut l, &mut r);
+        let mut vinyl = VinylCrackle::new(t.vinyl.clone());
+        vinyl.process(&mut l, &mut r);
         let g = t.gain.clamp(0.0, 1.5);
         let (pg_l, pg_r) = pan_gains(t.pan);
         for i in 0..total {
@@ -200,7 +206,10 @@ pub fn write_project_to(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Clip, ClipKind as CK, InstrumentKind, Note, TrackKind};
+    use crate::model::{
+        Clip, ClipKind as CK, DoubleSettings, InstrumentKind, ModMode, ModSettings, Note,
+        ReverbMode, TrackKind,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -322,5 +331,80 @@ mod tests {
         });
         let (l, _) = render_mix(&p3, &takes, 0.8);
         assert!(l.iter().any(|x| x.abs() > 0.01));
+    }
+
+    #[test]
+    fn mix_renders_fuzz_modulation_reverb_modes_and_double_tracking() {
+        let mut p = Project::default();
+        let t = &mut p.tracks[0];
+        t.gain = 1.0;
+        let take: Arc<Vec<f32>> = Arc::new(
+            (0..9600)
+                .map(|i| (i as f32 * 0.08).sin() * 0.25)
+                .collect(),
+        );
+        p.clips.push(Clip {
+            id: 90,
+            track: p.tracks[0].id,
+            start: 0,
+            dur: 9600,
+            kind: CK::Audio {
+                take: 1,
+                src_start: 0,
+                reversed: false,
+            },
+        });
+        let mut takes = HashMap::new();
+        takes.insert(1u64, take);
+        let (dry, _) = render_mix(&p, &takes, 1.0);
+        let differs = |a: &[f32], b: &[f32]| {
+            let n = a.len().min(b.len());
+            (0..n).any(|i| (a[i] - b[i]).abs() > 0.01)
+        };
+
+        p.tracks[0].distortion.bypass = false;
+        p.tracks[0].distortion.drive = 0.85;
+        p.tracks[0].distortion.fuzz = 1.0;
+        let (fuzz, _) = render_mix(&p, &takes, 1.0);
+        assert!(fuzz.iter().all(|x| x.is_finite()));
+        assert!(differs(&fuzz, &dry), "fuzz had no audible effect");
+        p.tracks[0].distortion.bypass = true;
+
+        p.tracks[0].modulation = ModSettings {
+            bypass: false,
+            mode: ModMode::Tremolo,
+            rate: 0.5,
+            depth: 0.9,
+            mix: 1.0,
+        };
+        let (modded, _) = render_mix(&p, &takes, 1.0);
+        assert!(modded.iter().all(|x| x.is_finite()));
+        assert!(differs(&modded, &dry), "modulation had no audible effect");
+        p.tracks[0].modulation.bypass = true;
+
+        p.tracks[0].double = DoubleSettings {
+            delay_ms: 14.0,
+            detune_cents: 8.0,
+        };
+        let (doubled, _) = render_mix(&p, &takes, 1.0);
+        assert!(doubled.iter().all(|x| x.is_finite()));
+        assert!(differs(&doubled, &dry), "double tracking had no effect");
+        assert!(doubled.len() > dry.len() + 600, "double delay tail truncated");
+        p.tracks[0].double = DoubleSettings::default();
+
+        for mode in [ReverbMode::Reverse, ReverbMode::Shimmer, ReverbMode::Gated] {
+            let track = &mut p.tracks[0];
+            track.reverb.bypass = false;
+            track.reverb.decay = 0.4;
+            track.reverb.damping = 0.4;
+            track.reverb.mix = 0.6;
+            track.reverb.mode = mode;
+            let (wet, _) = render_mix(&p, &takes, 1.0);
+            assert!(wet.iter().all(|x| x.is_finite()), "{mode:?} NaN");
+            assert!(wet.len() > dry.len(), "{mode:?} missing tail");
+            assert!(differs(&wet, &dry), "{mode:?} had no effect");
+            let tail_peak = wet[dry.len()..].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            assert!(tail_peak > 1e-5, "{mode:?} tail silent");
+        }
     }
 }

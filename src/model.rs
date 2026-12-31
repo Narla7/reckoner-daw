@@ -227,6 +227,9 @@ pub struct DistortionSettings {
     pub tone: f32,
     pub mix: f32,
     pub level: f32,
+    /// Extra fuzz / wall-of-sound saturation, 0..=1.
+    #[serde(default)]
+    pub fuzz: f32,
 }
 
 impl Default for DistortionSettings {
@@ -237,6 +240,29 @@ impl Default for DistortionSettings {
             tone: 0.55,
             mix: 0.70,
             level: 0.65,
+            fuzz: 0.35,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReverbMode {
+    #[default]
+    Hall,
+    Reverse,
+    Shimmer,
+    Gated,
+}
+
+impl ReverbMode {
+    pub const ALL: [ReverbMode; 4] = [Self::Hall, Self::Reverse, Self::Shimmer, Self::Gated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hall => "hall",
+            Self::Reverse => "reverse",
+            Self::Shimmer => "shimmer",
+            Self::Gated => "gated",
         }
     }
 }
@@ -247,6 +273,8 @@ pub struct ReverbSettings {
     pub decay: f32,
     pub damping: f32,
     pub mix: f32,
+    #[serde(default)]
+    pub mode: ReverbMode,
 }
 
 impl Default for ReverbSettings {
@@ -256,6 +284,7 @@ impl Default for ReverbSettings {
             decay: 0.50,
             damping: 0.45,
             mix: 0.30,
+            mode: ReverbMode::Hall,
         }
     }
 }
@@ -263,9 +292,114 @@ impl Default for ReverbSettings {
 impl ReverbSettings {
     pub fn tail_seconds(&self) -> f32 {
         if self.bypass || self.mix <= 0.01 {
-            0.0
+            return 0.0;
+        }
+        match self.mode {
+            ReverbMode::Hall => 0.3 + self.decay * 4.0,
+            ReverbMode::Reverse => 0.25 + self.decay * 4.2,
+            ReverbMode::Shimmer => 0.5 + self.decay * 4.5,
+            ReverbMode::Gated => 0.2 + self.decay * 0.9,
+        }
+    }
+
+    /// Gated mode reverb gate length in seconds.
+    pub fn gate_seconds(&self) -> f32 {
+        0.12 + self.decay.clamp(0.0, 1.0) * 0.9
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ModMode {
+    #[default]
+    Chorus,
+    Vibrato,
+    Tremolo,
+    Tape,
+}
+
+impl ModMode {
+    pub const ALL: [ModMode; 4] = [Self::Chorus, Self::Vibrato, Self::Tremolo, Self::Tape];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chorus => "chorus",
+            Self::Vibrato => "vibrato",
+            Self::Tremolo => "tremolo",
+            Self::Tape => "wobble",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Chorus => 0,
+            Self::Vibrato => 1,
+            Self::Tremolo => 2,
+            Self::Tape => 3,
+        }
+    }
+
+    pub fn rate_hz(self, rate: f32) -> f32 {
+        let r = rate.clamp(0.0, 1.0);
+        match self {
+            Self::Chorus => 0.08 * 50.0f32.powf(r),   // 0.08 .. 4 Hz
+            Self::Vibrato => 0.2 * 40.0f32.powf(r),   // 0.2 .. 8 Hz
+            Self::Tremolo => 0.3 * 30.0f32.powf(r),   // 0.3 .. 9 Hz
+            Self::Tape => 0.05 * 30.0f32.powf(r),     // 0.05 .. 1.5 Hz
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModSettings {
+    pub bypass: bool,
+    #[serde(default)]
+    pub mode: ModMode,
+    pub rate: f32,
+    pub depth: f32,
+    pub mix: f32,
+}
+
+impl Default for ModSettings {
+    fn default() -> Self {
+        Self {
+            bypass: true,
+            mode: ModMode::Chorus,
+            rate: 0.35,
+            depth: 0.45,
+            mix: 0.55,
+        }
+    }
+}
+
+impl ModSettings {
+    pub fn rate_hz(&self) -> f32 {
+        self.mode.rate_hz(self.rate)
+    }
+}
+
+/// Per-track automatic double-tracking: a tiny delay plus detune applied to
+/// the track source before its effect chain.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DoubleSettings {
+    #[serde(default)]
+    pub delay_ms: f32,
+    #[serde(default)]
+    pub detune_cents: f32,
+}
+
+pub const DOUBLE_DELAY_MS: f32 = 14.0;
+pub const DOUBLE_DETUNE_CENTS: f32 = 8.0;
+
+impl DoubleSettings {
+    pub fn active(&self) -> bool {
+        self.delay_ms > 0.01 || self.detune_cents.abs() > 0.01
+    }
+
+    pub fn tail_seconds(&self) -> f32 {
+        if self.active() {
+            self.delay_ms.clamp(0.0, 80.0) / 1000.0 + 0.02
         } else {
-            0.3 + self.decay * 4.0
+            0.0
         }
     }
 }
@@ -335,6 +469,10 @@ pub struct Track {
     pub vinyl: VinylSettings,
     #[serde(default)]
     pub eq: EqSettings,
+    #[serde(default)]
+    pub modulation: ModSettings,
+    #[serde(default)]
+    pub double: DoubleSettings,
 }
 
 impl Track {
@@ -494,6 +632,8 @@ impl Project {
             reverb: ReverbSettings::default(),
             vinyl: VinylSettings::default(),
             eq: EqSettings::default(),
+            modulation: ModSettings::default(),
+            double: DoubleSettings::default(),
         });
         self.active = Some(id);
         id
@@ -934,6 +1074,20 @@ mod tests {
             let back: Project = serde_json::from_str(&json).unwrap();
             assert_eq!(back.theme, theme);
         }
+    }
+
+    #[test]
+    fn older_projects_load_with_new_effect_defaults() {
+        let t: Track = serde_json::from_str(
+            r#"{"id":1,"name":"old","kind":"Audio","gain":0.8,"muted":false,"params":[0,0,0],
+                "distortion":{"bypass":true,"drive":0.45,"tone":0.55,"mix":0.7,"level":0.65},
+                "reverb":{"bypass":true,"decay":0.5,"damping":0.45,"mix":0.3}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.modulation, ModSettings::default());
+        assert!(!t.double.active());
+        assert_eq!(t.reverb.mode, ReverbMode::Hall);
+        assert_eq!(t.distortion.fuzz, 0.0);
     }
 
     #[test]

@@ -1,7 +1,9 @@
-use crate::dsp::{Distortion, GraphicEq, Instrument, Reverb, VinylCrackle, pan_gains};
+use crate::dsp::{
+    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, VinylCrackle, pan_gains,
+};
 use crate::model::{
-    ClipKind, EqSettings, InstrumentKind, Note, Project, ReverbSettings, SR, TrackId, TrackKind,
-    VinylSettings,
+    ClipKind, DoubleSettings, EqSettings, InstrumentKind, ModSettings, Note, Project,
+    ReverbSettings, SR, TrackId, TrackKind, VinylSettings,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -41,6 +43,8 @@ pub struct TrackPlan {
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
     pub vinyl: VinylSettings,
+    pub modulation: ModSettings,
+    pub double: DoubleSettings,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub audio: Vec<AudioItem>,
     pub notes: Vec<NoteItem>,
@@ -98,6 +102,8 @@ impl PlaybackPlan {
                 dist: t.distortion.clone(),
                 rev: t.reverb.clone(),
                 vinyl: t.vinyl.clone(),
+                modulation: t.modulation.clone(),
+                double: t.double.clone(),
                 instrument: t.instrument().map(|k| (k, t.params)),
                 audio,
                 notes,
@@ -117,6 +123,8 @@ pub struct LiveTrackSpec {
     pub dist: crate::model::DistortionSettings,
     pub rev: ReverbSettings,
     pub vinyl: VinylSettings,
+    pub modulation: ModSettings,
+    pub double: DoubleSettings,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub monitor: bool,
     pub preview: bool,
@@ -179,6 +187,8 @@ struct RtTrack {
     dist: Distortion,
     rev: Reverb,
     vinyl: VinylCrackle,
+    modulation: Modulation,
+    double: DoubleTrack,
     instrument: Option<Instrument>,
     audio: Vec<AudioItem>,
     notes: Vec<NoteItem>,
@@ -215,6 +225,8 @@ impl RtTransport {
                     dist: Distortion::new(tp.dist.clone()),
                     rev: Reverb::new(tp.rev.clone()),
                     vinyl: VinylCrackle::new(tp.vinyl.clone()),
+                    modulation: Modulation::new(tp.modulation.clone()),
+                    double: DoubleTrack::new(tp.double.clone()),
                     instrument,
                     audio: tp.audio.clone(),
                     notes: tp.notes.clone(),
@@ -233,6 +245,8 @@ struct Preview {
     dist: Distortion,
     rev: Reverb,
     vinyl: VinylCrackle,
+    modulation: Modulation,
+    double: DoubleTrack,
 }
 
 impl Preview {
@@ -247,6 +261,8 @@ impl Preview {
             dist: Distortion::new(spec.dist.clone()),
             rev: Reverb::new(spec.rev.clone()),
             vinyl: VinylCrackle::new(spec.vinyl.clone()),
+            modulation: Modulation::new(spec.modulation.clone()),
+            double: DoubleTrack::new(spec.double.clone()),
             instrument,
             spec,
         }
@@ -265,6 +281,8 @@ impl Preview {
             self.dist.set_settings(spec.dist.clone());
             self.rev.set_settings(spec.rev.clone());
             self.vinyl.set_settings(spec.vinyl.clone());
+            self.modulation.set_settings(spec.modulation.clone());
+            self.double.set_settings(spec.double.clone());
             self.spec = spec;
         }
     }
@@ -425,6 +443,8 @@ impl Engine {
                             rt.dist.set_settings(spec.dist.clone());
                             rt.rev.set_settings(spec.rev.clone());
                             rt.vinyl.set_settings(spec.vinyl.clone());
+                            rt.modulation.set_settings(spec.modulation.clone());
+                            rt.double.set_settings(spec.double.clone());
                             if let (Some(inst), Some((_, p))) = (rt.instrument.as_mut(), spec.instrument) {
                                 inst.set_params(p);
                             }
@@ -557,10 +577,12 @@ impl Engine {
                         r[i] += mono[i];
                     }
                 }
+                rt.double.process(&mut l, &mut r);
                 rt.eq.process(&mut l, &mut r);
                 rt.dist.process(&mut l, &mut r);
-                rt.vinyl.process(&mut l, &mut r);
+                rt.modulation.process(&mut l, &mut r);
                 rt.rev.process(&mut l, &mut r);
+                rt.vinyl.process(&mut l, &mut r);
                 let g = rt.gain.clamp(0.0, 1.5);
                 let (pg_l, pg_r) = pan_gains(rt.pan);
                 for i in 0..frames {
@@ -586,10 +608,12 @@ impl Engine {
                     l[i] = mono[i];
                     r[i] = mono[i];
                 }
+                p.double.process(&mut l, &mut r);
                 p.eq.process(&mut l, &mut r);
                 p.dist.process(&mut l, &mut r);
-                p.vinyl.process(&mut l, &mut r);
+                p.modulation.process(&mut l, &mut r);
                 p.rev.process(&mut l, &mut r);
+                p.vinyl.process(&mut l, &mut r);
                 let g = p.spec.gain.clamp(0.0, 1.5);
                 let (pg_l, pg_r) = pan_gains(p.spec.pan);
                 for i in 0..frames {
@@ -768,6 +792,8 @@ mod tests {
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
             vinyl: track.vinyl.clone(),
+            modulation: track.modulation.clone(),
+            double: track.double.clone(),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: false,
             preview,
@@ -950,6 +976,12 @@ mod tests {
             t.vinyl.bypass = false;
             t.vinyl.amount = 0.5;
             t.vinyl.hiss = 0.3;
+            t.modulation.bypass = false;
+            t.modulation.depth = 0.5;
+            t.double = DoubleSettings {
+                delay_ms: 14.0,
+                detune_cents: 8.0,
+            };
             p.clips.push(Clip {
                 id: 200,
                 track: t.id,

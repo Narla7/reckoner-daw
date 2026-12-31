@@ -5,8 +5,9 @@ use crate::audio::{
 use crate::export;
 use crate::import;
 use crate::model::{
-    Clip, ClipId, ClipKind, EQ_LABELS, InstrumentKind, KeyboardMode, Note, Project, ROOT_NAMES,
-    SR, ScaleKind, ThemeKind, Track, TrackId, TrackKind, smart_key_labels, smart_key_pitches,
+    Clip, ClipId, ClipKind, DOUBLE_DELAY_MS, DOUBLE_DETUNE_CENTS, DoubleSettings, EQ_LABELS,
+    InstrumentKind, KeyboardMode, ModMode, Note, Project, ROOT_NAMES, ReverbMode, SR, ScaleKind,
+    ThemeKind, Track, TrackId, TrackKind, smart_key_labels, smart_key_pitches,
 };
 use crate::storage;
 use gpui::{
@@ -179,6 +180,7 @@ enum SliderTarget {
     Inst(TrackId, usize),
     Dist(TrackId, usize),
     Rev(TrackId, usize),
+    Mod(TrackId, usize),
     Vinyl(TrackId, usize),
     Pan(TrackId),
     EqBand(TrackId, usize),
@@ -274,6 +276,8 @@ pub struct DawApp {
     vdrag: Option<VDrag>,
     rename: Option<RenameState>,
     notice: Option<Notice>,
+    import_open: bool,
+    import_detect: bool,
     midi: Option<MidiEditor>,
     midi_origin: Rc<Cell<Point<Pixels>>>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
@@ -313,6 +317,8 @@ impl DawApp {
             vdrag: None,
             rename: None,
             notice: None,
+            import_open: false,
+            import_detect: true,
             midi: None,
             midi_origin: Rc::new(Cell::new(Point::default())),
             tl_origin: Rc::new(Cell::new(Point::default())),
@@ -384,6 +390,8 @@ impl DawApp {
             dist: track.distortion.clone(),
             rev: track.reverb.clone(),
             vinyl: track.vinyl.clone(),
+            modulation: track.modulation.clone(),
+            double: track.double.clone(),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: self.monitor
                 && preview
@@ -674,6 +682,62 @@ impl DawApp {
         }
     }
 
+    /// One-click stereo double-tracking: original hard-left, copy hard-right
+    /// with a tiny delay and detune.
+    fn double_track(&mut self, id: TrackId) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before double-tracking tracks");
+            return;
+        }
+        let Some(orig_name) = self.project.track(id).map(|t| t.name.clone()) else {
+            self.set_status("select a track to double-track");
+            return;
+        };
+        let base = orig_name
+            .strip_suffix(" L")
+            .or_else(|| orig_name.strip_suffix(" R"))
+            .unwrap_or(&orig_name)
+            .trim_end()
+            .to_string();
+        let base = if base.is_empty() { "track".to_string() } else { base };
+        self.release_all_notes();
+        self.snapshot();
+        let Some(copy_id) = self.project.duplicate_track(id) else {
+            return;
+        };
+        if let Some(orig) = self.project.track_mut(id) {
+            orig.name = format!("{base} L");
+            orig.pan = -1.0;
+            orig.double = DoubleSettings::default();
+        }
+        if let Some(copy) = self.project.track_mut(copy_id) {
+            copy.name = format!("{base} R");
+            copy.pan = 1.0;
+            copy.double = DoubleSettings {
+                delay_ms: DOUBLE_DELAY_MS,
+                detune_cents: DOUBLE_DETUNE_CENTS,
+            };
+        }
+        self.selected = None;
+        self.push_active();
+        self.save();
+        self.set_status(format!(
+            "double-tracked → {base} L / {base} R · hard L/R · {:.0} ms · {:+.0} ct",
+            DOUBLE_DELAY_MS, DOUBLE_DETUNE_CENTS
+        ));
+    }
+
+    fn clear_double(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        self.snapshot();
+        if let Some(t) = self.project.track_mut(id) {
+            t.double = DoubleSettings::default();
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("double-tracking cleared");
+    }
+
     // ------------------------------------------------------------ midi editor
 
     /// Open the MIDI editor for the selected instrument clip, or fall back to
@@ -958,6 +1022,27 @@ impl DawApp {
         self.status = "midi note deleted".to_string();
     }
 
+    /// Show import options first: a persisted detect-scale toggle and a
+    /// "choose files" action.
+    fn open_import_options(&mut self) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before importing");
+            return;
+        }
+        self.import_open = true;
+        self.set_status("import · choose detect scale, then pick file(s)");
+    }
+
+    fn confirm_import(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit() {
+            self.import_open = false;
+            self.set_status("stop the transport before importing");
+            return;
+        }
+        self.import_open = false;
+        self.import_audio_dialog(cx);
+    }
+
     /// Open the desktop file picker, then import each chosen audio file as a
     /// fresh audio track with its clip starting at 0.
     fn import_audio_dialog(&mut self, cx: &mut Context<Self>) {
@@ -965,6 +1050,7 @@ impl DawApp {
             self.set_status("stop the transport before importing");
             return;
         }
+        let detect = self.import_detect;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -977,8 +1063,17 @@ impl DawApp {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(Ok(Some(paths))) => {
+                        let mut detections = Vec::new();
                         for path in paths {
-                            app.import_file(&path);
+                            if let Some(line) = app.import_file(&path, detect) {
+                                detections.push(line);
+                            }
+                        }
+                        if !detections.is_empty() {
+                            app.notice = Some(Notice {
+                                title: "detected scale".into(),
+                                detail: detections.join("\n"),
+                            });
                         }
                     }
                     Ok(Ok(None)) => app.set_status("import cancelled"),
@@ -991,17 +1086,17 @@ impl DawApp {
         .detach();
     }
 
-    fn import_file(&mut self, path: &Path) {
+    fn import_file(&mut self, path: &Path, detect_scale: bool) -> Option<String> {
         if !self.can_edit() {
             self.set_status("stop the transport before importing");
-            return;
+            return None;
         }
         let samples = match import::load_audio_file(path) {
             Ok(s) => s,
             Err(e) => {
                 let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 self.set_status(format!("import failed ({name}): {e}"));
-                return;
+                return None;
             }
         };
         let dur = samples.len() as u64;
@@ -1011,6 +1106,19 @@ impl DawApp {
             .and_then(|s| s.to_str())
             .unwrap_or("audio")
             .to_string();
+        let is_wav = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false);
+        let detection = if detect_scale && is_wav {
+            Some(match import::detect_scale(&samples, SR) {
+                Some(key) => format!("{file_label}  →  {}", key.label()),
+                None => format!("{file_label}  →  no clear major/minor key"),
+            })
+        } else {
+            None
+        };
         self.release_all_notes();
         self.snapshot();
         let take_id = self.project.alloc_id();
@@ -1039,6 +1147,7 @@ impl DawApp {
         self.push_active();
         self.save();
         self.status = format!("imported {file_label} · new audio track · {}", fmt_time(dur));
+        detection
     }
 
     fn delete_track(&mut self, id: TrackId) {
@@ -1396,11 +1505,22 @@ impl DawApp {
             return;
         }
 
-        // A result notice (export complete / failed) swallows keys until
-        // dismissed; Enter, Esc or Space closes it.
+        // A result notice (export complete / detected scale) swallows keys
+        // until dismissed; Enter, Esc or Space closes it.
         if self.notice.is_some() {
             if !mods.control && (key == "enter" || key == "escape" || key == "space") {
                 self.notice = None;
+            }
+            return;
+        }
+
+        // Import options modal: Esc cancels, Enter opens the file picker.
+        if self.import_open {
+            if !mods.control && key == "escape" {
+                self.import_open = false;
+                self.set_status("import cancelled");
+            } else if !mods.control && key == "enter" {
+                self.confirm_import(cx);
             }
             return;
         }
@@ -1450,7 +1570,7 @@ impl DawApp {
                     }
                 }
                 ("e", _) => self.export_audio_dialog(cx),
-                ("i", _) => self.import_audio_dialog(cx),
+                ("i", _) => self.open_import_options(),
                 ("m", _) => self.open_midi_editor(),
                 ("-", _) | ("_", _) => self.seek(0),
                 ("+", _) | ("=", _) => {
@@ -1746,7 +1866,8 @@ impl DawApp {
                         0 => d.drive = v,
                         1 => d.tone = v,
                         2 => d.mix = v,
-                        _ => d.level = v,
+                        3 => d.level = v,
+                        _ => d.fuzz = v,
                     }
                 }
                 self.push_spec(id, active);
@@ -1759,6 +1880,18 @@ impl DawApp {
                         0 => r.decay = v,
                         1 => r.damping = v,
                         _ => r.mix = v,
+                    }
+                }
+                self.push_spec(id, active);
+            }
+            SliderTarget::Mod(id, field) => {
+                let active = self.project.active == Some(id);
+                if let Some(t) = self.project.track_mut(id) {
+                    let m = &mut t.modulation;
+                    match field {
+                        0 => m.rate = v,
+                        1 => m.depth = v,
+                        _ => m.mix = v,
                     }
                 }
                 self.push_spec(id, active);
@@ -1813,7 +1946,8 @@ impl DawApp {
                     0 => t.distortion.drive,
                     1 => t.distortion.tone,
                     2 => t.distortion.mix,
-                    _ => t.distortion.level,
+                    3 => t.distortion.level,
+                    _ => t.distortion.fuzz,
                 })
                 .unwrap_or(0.0),
             SliderTarget::Rev(id, f) => get_track(id)
@@ -1821,6 +1955,13 @@ impl DawApp {
                     0 => t.reverb.decay,
                     1 => t.reverb.damping,
                     _ => t.reverb.mix,
+                })
+                .unwrap_or(0.0),
+            SliderTarget::Mod(id, f) => get_track(id)
+                .map(|t| match f {
+                    0 => t.modulation.rate,
+                    1 => t.modulation.depth,
+                    _ => t.modulation.mix,
                 })
                 .unwrap_or(0.0),
             SliderTarget::Vinyl(id, f) => get_track(id)
@@ -1867,6 +2008,11 @@ impl DawApp {
             SliderTarget::Rev(id, _) => {
                 if let Some(t) = self.project.track_mut(id) {
                     t.reverb.bypass = false;
+                }
+            }
+            SliderTarget::Mod(id, _) => {
+                if let Some(t) = self.project.track_mut(id) {
+                    t.modulation.bypass = false;
                 }
             }
             SliderTarget::Vinyl(id, _) => {
@@ -1961,7 +2107,51 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
-        self.set_status("reverb reset to defaults · on");
+        self.set_status("reverb reset to defaults (hall) · on");
+    }
+
+    fn set_reverb_mode(&mut self, id: TrackId, mode: ReverbMode) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.reverb.mode = mode;
+            t.reverb.bypass = false;
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status(format!("reverb → {} · on", mode.label()));
+    }
+
+    fn toggle_mod(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.modulation.bypass = !t.modulation.bypass;
+        }
+        self.push_spec(id, active);
+        self.save();
+    }
+
+    fn reset_mod(&mut self, id: TrackId) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.modulation = crate::model::ModSettings {
+                bypass: false,
+                ..Default::default()
+            };
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status("modulation reset to defaults (chorus) · on");
+    }
+
+    fn set_mod_mode(&mut self, id: TrackId, mode: ModMode) {
+        let active = self.project.active == Some(id);
+        if let Some(t) = self.project.track_mut(id) {
+            t.modulation.mode = mode;
+            t.modulation.bypass = false;
+        }
+        self.push_spec(id, active);
+        self.save();
+        self.set_status(format!("modulation → {} · on", mode.label()));
     }
 
     fn reset_vinyl(&mut self, id: TrackId) {
@@ -2574,7 +2764,8 @@ fn paint_circle(window: &mut Window, cx: f32, cy: f32, radius: f32, alpha: f32) 
     }
 }
 
-/// Distortion display: jagged sine whose amplitude/ripple tracks drive and tone.
+/// Distortion display: jagged sine whose amplitude/ripple tracks drive, tone,
+/// mix, volume and fuzz/wall saturation.
 fn paint_distortion_visual(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -2582,6 +2773,7 @@ fn paint_distortion_visual(
     tone: f32,
     mix: f32,
     level: f32,
+    fuzz: f32,
     on: bool,
 ) {
     let ox = bounds.origin.x.as_f32();
@@ -2591,10 +2783,8 @@ fn paint_distortion_visual(
     let center = oy + h * 0.5;
     paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
     paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM(), 0.35, PLUGIN_DIM(), 0.0);
-    // All four controls visibly shape the wave: Drive grows/roughens it, Tone
-    // and Mix deepen the jagged harmonics, Volume scales it vertically.
-    let amp = (10.0 + 14.0 * drive) * (0.50 + 0.60 * level);
-    let jag_amp = 2.0 + 4.0 * tone + 5.0 * mix;
+    let amp = (10.0 + 14.0 * drive + 4.0 * fuzz) * (0.50 + 0.60 * level);
+    let jag_amp = 2.0 + 4.0 * tone + 5.0 * mix + 5.0 * fuzz;
     let mut b = PathBuilder::stroke(px(1.35));
     let steps = 180;
     for i in 0..=steps {
@@ -2603,11 +2793,80 @@ fn paint_distortion_visual(
         let phase = t * std::f32::consts::TAU * 2.1;
         let base = phase.sin();
         let jag = ((phase * 10.5) + 0.4).sin() * (0.22 + 0.78 * drive);
-        let y = center - base * amp + jag * jag_amp;
+        let square = base.tanh() * (0.4 + 1.4 * fuzz) - base * 1.4 * fuzz;
+        let y = center - (base * (1.0 - fuzz) + square * fuzz) * amp + jag * jag_amp;
         if i == 0 {
             b.move_to(point(px(x), px(y)));
         } else {
             b.line_to(point(px(x), px(y)));
+        }
+    }
+    if let Ok(path) = b.build() {
+        let color = if on { rgb(FG()).alpha(0.92) } else { rgb(MUTED()).alpha(0.24) };
+        window.paint_path(path, color);
+    }
+}
+
+/// Modulation display: oscillating wave whose amplitude/speed track depth/rate.
+fn paint_modulation_visual(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    mode: usize,
+    rate: f32,
+    depth: f32,
+    mix: f32,
+    on: bool,
+) {
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+    let center = oy + h * 0.5;
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
+    paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM(), 0.35, PLUGIN_DIM(), 0.0);
+    let cycles = 0.75 + rate * 2.75;
+    let amp = (4.0 + depth * 22.0) * (0.65 + 0.35 * mix);
+    let mut b = PathBuilder::stroke(px(1.35));
+    let steps = 180;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = ox + 4.0 + (w - 8.0) * t;
+        let phase = t * std::f32::consts::TAU * cycles;
+        let y = if mode == 2 {
+            // Tremolo: dotted amplitude envelope.
+            let e = 0.5 + 0.5 * phase.sin();
+            center - (e * 2.0 - 1.0) * amp
+        } else {
+            let wobble = if mode == 3 {
+                0.15 * (phase * 5.7).sin()
+            } else {
+                0.0
+            };
+            center - (phase + wobble).sin() * amp
+        };
+        if i == 0 {
+            b.move_to(point(px(x), px(y)));
+        } else {
+            b.line_to(point(px(x), px(y)));
+        }
+    }
+    // A second faint wave gives chorus/tape modes visible stereo width.
+    if mode == 0 || mode == 3 {
+        let mut c = PathBuilder::stroke(px(1.0));
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = ox + 4.0 + (w - 8.0) * t;
+            let phase = t * std::f32::consts::TAU * cycles + 1.1;
+            let y = center - phase.sin() * amp * 0.65;
+            if i == 0 {
+                c.move_to(point(px(x), px(y)));
+            } else {
+                c.line_to(point(px(x), px(y)));
+            }
+        }
+        if let Ok(path2) = c.build() {
+            let color2 = if on { rgb(ACCENT()).alpha(0.55) } else { rgb(MUTED()).alpha(0.16) };
+            window.paint_path(path2, color2);
         }
     }
     if let Ok(path) = b.build() {
@@ -3073,7 +3332,7 @@ impl Render for DawApp {
                 false,
                 can_edit,
                 cx,
-                |app, cx| app.import_audio_dialog(cx),
+                |app, _cx| app.open_import_options(),
             ));
 
         // ---- track rail
@@ -3435,6 +3694,14 @@ impl Render for DawApp {
                         can_edit,
                         cx,
                         move |app, _cx| app.duplicate_track(tid),
+                    ))
+                    .child(button(
+                        ("dbl_t", tid as usize),
+                        "double",
+                        false,
+                        can_edit,
+                        cx,
+                        move |app, _cx| app.double_track(tid),
                     )),
             );
             insp_children.push(
@@ -3460,6 +3727,34 @@ impl Render for DawApp {
                             }),
                     ),
             );
+            if t.double.active() {
+                insp_children.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(rgb(ACCENT()))
+                                .child(format!(
+                                    "double-tracked · {:.0} ms · {:+.0} ct",
+                                    t.double.delay_ms, t.double.detune_cents
+                                )),
+                        )
+                        .child(div().flex_1())
+                        .child(button(
+                            ("clr_dt", tid as usize),
+                            "clear",
+                            false,
+                            can_edit,
+                            cx,
+                            move |app, _cx| app.clear_double(tid),
+                        )),
+                );
+            }
             if let TrackKind::Instrument(kind) = t.kind {
                 let mut inst_btns: Vec<gpui::AnyElement> = Vec::new();
                 for (i, k) in InstrumentKind::ALL.iter().enumerate() {
@@ -3545,7 +3840,7 @@ impl Render for DawApp {
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .child(fx_toggle((tid as usize) * 4 + 3, eq_on, cx, move |app, _cx| {
+                .child(fx_toggle((tid as usize) * 16 + 4, eq_on, cx, move |app, _cx| {
                     app.toggle_eq(tid)
                 }))
                 .child(
@@ -3762,7 +4057,7 @@ impl Render for DawApp {
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .child(fx_toggle((tid as usize) * 2, d_on, cx, move |app, _cx| {
+                .child(fx_toggle((tid as usize) * 16, d_on, cx, move |app, _cx| {
                     app.toggle_distortion(tid)
                 }))
                 .child(
@@ -3787,7 +4082,8 @@ impl Render for DawApp {
                         .text_color(rgb(MUTED()))
                         .child(if d_on { "on" } else { "bypass" }),
                 );
-            let (d_drive, d_tone, d_mix, d_level) = (d.drive, d.tone, d.mix, d.level);
+            let (d_drive, d_tone, d_mix, d_level, d_fuzz) =
+                (d.drive, d.tone, d.mix, d.level, d.fuzz);
             let dist_area = div()
                 .id(("fx_area_d", tid as usize))
                 .relative()
@@ -3825,7 +4121,7 @@ impl Render for DawApp {
                             |_, _, _| {},
                             move |bounds: Bounds<Pixels>, _, window, _| {
                                 paint_distortion_visual(
-                                    window, bounds, d_drive, d_tone, d_mix, d_level, d_on,
+                                    window, bounds, d_drive, d_tone, d_mix, d_level, d_fuzz, d_on,
                                 );
                             },
                         )
@@ -3856,7 +4152,7 @@ impl Render for DawApp {
                 .gap(px(8.0))
                 .w_full()
                 .child(drag_field(
-                    (tid as usize) * 8,
+                    (tid as usize) * 16,
                     "Tone",
                     format!(
                         "{:.0} Hz",
@@ -3866,19 +4162,26 @@ impl Render for DawApp {
                     cx,
                 ))
                 .child(drag_field(
-                    (tid as usize) * 8 + 1,
+                    (tid as usize) * 16 + 1,
                     "Volume",
                     format!("{:.1}", d.level * 10.0),
                     SliderTarget::Dist(tid, 3),
                     cx,
                 ))
                 .child(drag_field(
-                    (tid as usize) * 8 + 2,
+                    (tid as usize) * 16 + 2,
                     "Mix",
                     format!("{:.0} %", d.mix * 100.0),
                     SliderTarget::Dist(tid, 2),
                     cx,
                 ));
+            let dist_fuzz_row = div().flex().flex_row().w_full().child(drag_field(
+                (tid as usize) * 16 + 3,
+                "Fuzz / wall",
+                format!("{:.0} %", d.fuzz * 100.0),
+                SliderTarget::Dist(tid, 4),
+                cx,
+            ));
             insp_children.push(
                 div()
                     .flex()
@@ -3893,7 +4196,184 @@ impl Render for DawApp {
                     .overflow_hidden()
                     .child(dist_header)
                     .child(dist_area)
-                    .child(dist_fields),
+                    .child(dist_fields)
+                    .child(dist_fuzz_row),
+            );
+
+            // modulation plugin card: chorus / vibrato / tremolo / tape wobble
+            let md = t.modulation.clone();
+            let m_on = !md.bypass;
+            let mod_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(fx_toggle((tid as usize) * 16 + 2, m_on, cx, move |app, _cx| {
+                    app.toggle_mod(tid)
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if m_on { FG() } else { MUTED() }))
+                        .child("modulation"),
+                )
+                .child(div().flex_1())
+                .child(button(
+                    ("rst_m", tid as usize),
+                    "reset",
+                    false,
+                    true,
+                    cx,
+                    move |app, _cx| app.reset_mod(tid),
+                ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(rgb(MUTED()))
+                        .child(if m_on { "on" } else { "bypass" }),
+                );
+            let mut mod_mode_btns: Vec<gpui::AnyElement> = Vec::new();
+            for (mi, mode) in ModMode::ALL.iter().copied().enumerate() {
+                let sel = md.mode == mode;
+                let mut b = div()
+                    .id(("modbtn", (tid as usize) * 4 + mi))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(19.0))
+                    .px(px(4.0))
+                    .border_1()
+                    .border_color(rgb(if sel { ACCENT() } else { BORDER() }))
+                    .bg(rgb(if sel { HOVER() } else { ROW() }))
+                    .text_size(px(8.5))
+                    .text_color(rgb(if sel { FG() } else { MUTED() }))
+                    .child(mode.label());
+                if can_edit {
+                    b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER()))).on_click(cx.listener(
+                        move |this, _ev: &ClickEvent, _window, cx| {
+                            this.set_mod_mode(tid, mode);
+                            cx.notify();
+                        },
+                    ));
+                }
+                mod_mode_btns.push(b.into_any_element());
+            }
+            let mod_modes = div().flex().flex_row().gap(px(2.0)).w_full().children(mod_mode_btns);
+            let (md_rate, md_depth, md_mix, md_mode) = (md.rate, md.depth, md.mix, md.mode);
+            let md_rate_hz = md.rate_hz();
+            let mod_area = div()
+                .id(("fx_area_m", tid as usize))
+                .relative()
+                .w_full()
+                .h(px(74.0))
+                .cursor_row_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.begin_vdrag(SliderTarget::Mod(tid, 1), ev.position.y.as_f32());
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                    this.drag_vertical(ev);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                        this.end_vdrag();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().absolute().size_full().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds: Bounds<Pixels>, _, window, _| {
+                                paint_modulation_visual(
+                                    window,
+                                    bounds,
+                                    md_mode.index(),
+                                    md_rate,
+                                    md_depth,
+                                    md_mix,
+                                    m_on,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(30.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(if m_on { FG() } else { MUTED() }))
+                        .child(format!("{:.0} %", md.depth * 100.0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill_badge("Depth")),
+                );
+            let mod_fields = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .w_full()
+                .child(drag_field(
+                    (tid as usize) * 16 + 9,
+                    "Rate",
+                    format!("{:.2} Hz", md_rate_hz),
+                    SliderTarget::Mod(tid, 0),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 16 + 10,
+                    "Depth",
+                    format!("{:.0} %", md_depth * 100.0),
+                    SliderTarget::Mod(tid, 1),
+                    cx,
+                ))
+                .child(drag_field(
+                    (tid as usize) * 16 + 11,
+                    "Mix",
+                    format!("{:.0} %", md_mix * 100.0),
+                    SliderTarget::Mod(tid, 2),
+                    cx,
+                ));
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(PLUGIN_BG()))
+                    .border_1()
+                    .border_color(rgb(if m_on { BORDER() } else { PLUGIN_DIM() }))
+                    .overflow_hidden()
+                    .child(mod_header)
+                    .child(mod_modes)
+                    .child(mod_area)
+                    .child(mod_fields),
             );
 
             // reverb plugin card; drag Amount up/down
@@ -3905,7 +4385,7 @@ impl Render for DawApp {
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .child(fx_toggle((tid as usize) * 2 + 1, r_on, cx, move |app, _cx| {
+                .child(fx_toggle((tid as usize) * 16 + 1, r_on, cx, move |app, _cx| {
                     app.toggle_reverb(tid)
                 }))
                 .child(
@@ -3930,6 +4410,34 @@ impl Render for DawApp {
                         .text_color(rgb(MUTED()))
                         .child(if r_on { "on" } else { "bypass" }),
                 );
+            let mut rev_mode_btns: Vec<gpui::AnyElement> = Vec::new();
+            for (ri, mode) in ReverbMode::ALL.iter().copied().enumerate() {
+                let sel = rv.mode == mode;
+                let mut b = div()
+                    .id(("revbtn", (tid as usize) * 4 + ri))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(19.0))
+                    .px(px(4.0))
+                    .border_1()
+                    .border_color(rgb(if sel { ACCENT() } else { BORDER() }))
+                    .bg(rgb(if sel { HOVER() } else { ROW() }))
+                    .text_size(px(8.5))
+                    .text_color(rgb(if sel { FG() } else { MUTED() }))
+                    .child(mode.label());
+                if can_edit {
+                    b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER()))).on_click(cx.listener(
+                        move |this, _ev: &ClickEvent, _window, cx| {
+                            this.set_reverb_mode(tid, mode);
+                            cx.notify();
+                        },
+                    ));
+                }
+                rev_mode_btns.push(b.into_any_element());
+            }
+            let rev_modes = div().flex().flex_row().gap(px(2.0)).w_full().children(rev_mode_btns);
             let (rv_mix, rv_decay, rv_damping) = (rv.mix, rv.decay, rv.damping);
             let rev_area = div()
                 .id(("fx_area_r", tid as usize))
@@ -3999,14 +4507,14 @@ impl Render for DawApp {
                 .gap(px(8.0))
                 .w_full()
                 .child(drag_field(
-                    (tid as usize) * 8 + 3,
+                    (tid as usize) * 16 + 4,
                     "Decay",
                     format!("{:.1} s", 0.3 + rv.decay * 4.0),
                     SliderTarget::Rev(tid, 0),
                     cx,
                 ))
                 .child(drag_field(
-                    (tid as usize) * 8 + 4,
+                    (tid as usize) * 16 + 5,
                     "Damping",
                     format!("{:.0} %", rv.damping * 100.0),
                     SliderTarget::Rev(tid, 1),
@@ -4025,6 +4533,7 @@ impl Render for DawApp {
                     .border_color(rgb(if r_on { BORDER() } else { PLUGIN_DIM() }))
                     .overflow_hidden()
                     .child(rev_header)
+                    .child(rev_modes)
                     .child(rev_area)
                     .child(rev_fields),
             );
@@ -4038,7 +4547,7 @@ impl Render for DawApp {
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .child(fx_toggle((tid as usize) * 4 + 2, v_on, cx, move |app, _cx| {
+                .child(fx_toggle((tid as usize) * 16 + 3, v_on, cx, move |app, _cx| {
                     app.toggle_vinyl(tid)
                 }))
                 .child(
@@ -4130,14 +4639,14 @@ impl Render for DawApp {
                 .gap(px(8.0))
                 .w_full()
                 .child(drag_field(
-                    (tid as usize) * 8 + 5,
+                    (tid as usize) * 16 + 6,
                     "Hiss",
                     format!("{:.0} %", vn.hiss * 100.0),
                     SliderTarget::Vinyl(tid, 1),
                     cx,
                 ))
                 .child(drag_field(
-                    (tid as usize) * 8 + 6,
+                    (tid as usize) * 16 + 7,
                     "Tone",
                     format!("{:.0} Hz", 400.0 * 2.0f32.powf(vn.tone * 5.0)),
                     SliderTarget::Vinyl(tid, 2),
@@ -4650,6 +5159,106 @@ impl Render for DawApp {
                 )
                 .into_any_element()
         });
+        let import_overlay: Option<gpui::AnyElement> = if self.import_open {
+            let detect = self.import_detect;
+            Some(
+                div()
+                    .id("import_backdrop")
+                    .occlude()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x000000).alpha(0.62))
+                    .child(
+                        div()
+                            .occlude()
+                            .w(px(430.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(PLUGIN_BG()))
+                            .border_1()
+                            .border_color(rgb(ACCENT()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT()))
+                                    .child("import audio"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(FG()))
+                                    .child("Choose WAV, MP3, FLAC, OGG or other supported audio files. Each file becomes a new audio track at 0:00."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(button(
+                                        ("imp_det", 0),
+                                        if detect { "detect scale: on" } else { "detect scale: off" },
+                                        detect,
+                                        true,
+                                        cx,
+                                        |app, _cx| {
+                                            app.import_detect = !app.import_detect;
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(MUTED()))
+                                            .child("autodetect major / minor key from WAV"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(MUTED()))
+                                    .child("Scale detection runs on WAV files only, reports major or minor keys, and never guesses pentatonic scales."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(button(
+                                        ("imp_cancel", 0),
+                                        "cancel",
+                                        false,
+                                        true,
+                                        cx,
+                                        |app, _cx| {
+                                            app.import_open = false;
+                                            app.set_status("import cancelled");
+                                        },
+                                    ))
+                                    .child(button(
+                                        ("imp_pick", 0),
+                                        "choose files",
+                                        true,
+                                        true,
+                                        cx,
+                                        |app, cx| app.confirm_import(cx),
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         // MIDI editor modal: click empty grid to add, drag a note to move it in
         // time/pitch, drag its right edge to resize, Delete removes it.
         let midi_state = self.midi.as_ref().map(|ed| (ed.clip, ed.selected));
@@ -4856,7 +5465,10 @@ impl Render for DawApp {
         } else {
             None
         };
-        let modal_overlay = rename_overlay.or(notice_overlay).or(midi_overlay);
+        let modal_overlay = rename_overlay
+            .or(notice_overlay)
+            .or(import_overlay)
+            .or(midi_overlay);
 
         div()
             .id("daw-root")

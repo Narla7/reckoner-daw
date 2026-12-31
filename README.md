@@ -24,11 +24,24 @@ backend, falls back to ALSA).
   with fresh ids). Every track has a horizontal **pan** control beside gain: drag
   left for L, right for R, centre = both channels; constant-power panning is
   applied to live preview and export.
-- **Import:** the `import audio` toolbar button (or `Ctrl+I`) opens the desktop file
-  picker. Chosen files (wav, mp3, flac, ogg/vorbis, and the other codecs supported by
-  Symphonia) are decoded, downmixed to mono, resampled to 48 kHz, and each becomes a
-  new audio track with its clip placed at 0. Names come from the file stem. Multiple
-  files can be selected.
+- **Double-tracking:** the inspector’s `double` button clones the active track and
+  its clips into a stereo pair: original renamed `<name> L` hard-left (pan −100),
+  copy `<name> R` hard-right (pan +100) with a 14 ms delay and +8 cent detune
+  applied before its effect chain. Tracks show a `double-tracked · 14 ms · +8 ct`
+  line with a `clear` button to remove the delay/detune. Playback, preview and WAV
+  export all include the double-tracking delay and detune.
+- **Import:** the `import` toolbar button (or `Ctrl+I`) opens an import options
+  modal first. Chosen files (wav, mp3, flac, ogg/vorbis, and the other codecs
+  supported by Symphonia) are decoded, downmixed to mono, resampled to 48 kHz, and
+  each becomes a new audio track with its clip placed at 0. Names come from the
+  file stem. Multiple files can be selected.
+  - **Detect scale on import:** the modal has a `detect scale: on/off` toggle
+    (remembered while the app is open, on by default). When enabled, every **WAV**
+    file is analysed and a modal reports its key after import, e.g. `C major` or
+    `Gb minor` (root names use flats like the project key controls). Detection only
+    considers **major** and **minor** keys and never tries to detect pentatonic
+    scales. Non-WAV imports skip detection; silence shows “no clear major/minor key”.
+    Importing does not change the project’s selected smart-key scale.
 - **Transport:** record, play/pause, stop. Click the ruler to place the playhead.
 - **Timeline:** select clips; drag to move in time or between same-kind tracks;
   drag clip edges to shorten; split at playhead; cut / copy / paste at playhead;
@@ -75,8 +88,8 @@ backend, falls back to ALSA).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain
-  `instrument/input/imported clip → graphic eq → distortion → vinyl → reverb → pan → gain`.
-  All four are custom DSP with bypass, drawn as compact plugin cards in the inspector
+  `instrument/input/imported clip → double-tracking → graphic eq → distortion → modulation → reverb → vinyl → pan → gain`.
+  All five are custom DSP with bypass, drawn as compact plugin cards in the inspector
   (the inspector scrolls with the mouse wheel when the cards don’t all fit):
   - **graphic eq**: seven vertical band sliders at 100, 200, 400, 800, 1.6k, 3.2k,
     6.4k Hz (±15 dB peaking filters) plus a white `Level` knob (overall trim,
@@ -84,19 +97,33 @@ backend, falls back to ALSA).
     flattens every band and level and turns the EQ on.
   - **distortion**: jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
-    and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
-  - **reverb**: concentric ripple display with an `Amount` pill; drag up to
-    increase reverb (mix) and down to decrease it (0–100%). Bottom fields `Decay`
-    (seconds) and `Damping` (%) also drag vertically. The pill switch bypasses it.
+    and `Mix` adjust by dragging up/down too. A `Fuzz / wall` field adds
+    asymmetric hard-clipped fuzz and sustain on top of the drive (0–100%); drag
+    vertically to change it. The pill switch bypasses the effect.
+  - **modulation**: mode buttons `chorus`, `vibrato`, `tremolo` and `wobble`
+    (tape wow/flutter, with a gentle 7 kHz roll-off). The wave display is the
+    `Depth` control — drag up/down; bottom fields `Rate` (Hz), `Depth` (%) and
+    `Mix` (%) also drag vertically. `reset` restores chorus defaults and turns it on.
+  - **reverb**: mode buttons `hall`, `reverse`, `shimmer`, `gated` above the
+    concentric ripple display, which is the `Amount` (mix) control — drag up/down.
+    Bottom fields `Decay` (seconds) and `Damping` (%) also drag vertically.
+    - `hall`: the original smooth comb/all-pass reverb.
+    - `reverse`: reverse-swell reverb — the dry signal is delayed by a 160 ms swell
+      window while the wet bloom ramps up into the note (shoegaze reverse wash).
+    - `shimmer`: adds an octave-up pitch-shifted layer to the wet reverb tail.
+    - `gated`: classic gated reverb; a transient opens the gate and it closes after
+      a decay-dependent window (0.12–1.02 s) with a short fade.
+    Clicking a mode button switches mode and turns reverb on; `reset` returns to hall.
   - **vinyl**: a generated vinyl-surface layer (filtered hiss plus random dust
     clicks and pops) added to the track. Drag the record display / `Crackle` pill up
     for more pops and weight, down for less; bottom `Hiss` and `Tone` fields also drag
     vertically. Useful on imported audio tracks or any instrument; bypassed by default.
-  - **Auto-enable + reset:** dragging any control on a bypassed card switches that
-    effect on immediately, so a drag always changes the sound and lights up the
-    visual. Every card has a `reset` button that restores its default Drive/Tone/…
-    values and turns the effect on. The waveform/ripple visuals follow every control
-    (distortion: drive/tone/mix/volume; reverb: amount/decay/damping).
+  - **Auto-enable + reset:** dragging any control on a bypassed card (or clicking a
+    reverb/modulation mode) switches that effect on immediately, so a change is
+    always audible and lights up the visual. Every card has a `reset` button that
+    restores its default values and turns the effect on. The waveform/ripple visuals
+    follow every control (distortion: drive/tone/mix/volume/fuzz; modulation:
+    mode/rate/depth/mix; reverb: amount/decay/damping).
   - Glitch/crush lives inside the glitch voice, not a track effect.
 - **Reverse:** non-destructive toggle on the audible slice of an audio clip; split
   and trim account for reversed playback order; playback and export both honour it.
@@ -140,7 +167,7 @@ backend, falls back to ALSA).
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 | `Ctrl+S` | Save project now |
 | `Ctrl+E` | Export WAV |
-| `Ctrl+I` | Import audio file(s) as new track(s) |
+| `Ctrl+I` | Open import options (detect scale toggle + file picker) |
 
 Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
@@ -152,13 +179,17 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
   multi-track input, hardware MIDI, device picker, or latency calibration.
 - Input latency is not compensated; recorded audio can sit slightly late. Violin is a
   synthesized bowed-string approximation, not a sampled instrument.
+- Reverse reverb delays the dry signal by 160 ms to make the swell land on the note;
+  WAV scale detection is a best-effort major/minor estimate (never pentatonic) and is
+  intentionally not applied to MP3/FLAC/OGG imports.
 - Reckoner OS packaging (Chromium/Python not needed anymore; Rust toolchain + build
   deps would be) is not wired into `install.sh` yet.
 
 ## Design notes
 
 - `src/model.rs` — tracks, clips, notes, edit rules (unit-tested; reversed split/trim).
-- `src/dsp.rs` — custom distortion, comb/all-pass reverb, six instruments.
+- `src/dsp.rs` — custom fuzz/distortion, modulation, hall/reverse/shimmer/gated
+  reverb, double-track pitch/delay, vinyl, EQ, six instruments.
 - `src/audio.rs` — cpal output/input, playback plans, live preview, recording engine.
 - `src/export.rs` — offline mixdown + WAV writer.
 - `src/storage.rs` — atomic JSON/raw-f32 autosave.
@@ -170,5 +201,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 23 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, graphic EQ DSP, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
+cd ~/Projects/daw && cargo test --release    # 31 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track DSP, WAV major/minor scale detection, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export with new FX, engine, storage
 ```

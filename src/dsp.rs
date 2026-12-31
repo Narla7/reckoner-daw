@@ -1,7 +1,8 @@
 use crate::model::{
-    DistortionSettings, EQ_FREQS, EqSettings, InstrumentKind, ReverbSettings, SR, VinylSettings,
+    DOUBLE_DELAY_MS, DistortionSettings, DoubleSettings, EQ_FREQS, EqSettings, InstrumentKind,
+    ModMode, ModSettings, ReverbMode, ReverbSettings, SR, VinylSettings,
 };
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 // ----------------------------------------------------------------- graphic eq
 
@@ -115,23 +116,115 @@ impl Distortion {
         }
         let s = &self.settings;
         let drive = s.drive.clamp(0.0, 1.0);
-        let pre = 1.0 + drive * 29.0;
-        let post = 1.0 / (1.0 + drive * 3.2);
+        let fuzz = s.fuzz.clamp(0.0, 1.0);
+        let pre = 1.0 + drive * 29.0 + fuzz * 16.0;
+        let post = 1.0 / (1.0 + drive * 3.2 + fuzz * 0.7);
         let tone = s.tone.clamp(0.0, 1.0);
         let fc = 250.0 * (16_000.0f32 / 250.0).powf(tone);
         let a = 1.0 - (-TAU * fc / SR as f32).exp();
         let mix = s.mix.clamp(0.0, 1.0);
         let level = s.level.clamp(0.0, 1.0) * 1.5;
+        let bias = 0.25f32.tanh();
+        let shape = |x: f32| -> f32 {
+            let x = x * pre;
+            let soft = x.tanh();
+            let driven = if fuzz <= 0.0 {
+                soft
+            } else {
+                // Asymmetric hard-clipped fuzz with zero DC on silence.
+                let asym = (x * 1.6 + 0.25).tanh() - bias;
+                let wall = (asym * 1.9).clamp(-1.0, 1.0);
+                soft * (1.0 - fuzz) + wall * fuzz
+            };
+            driven * post
+        };
         for i in 0..l.len() {
             let dry_l = l[i];
             let dry_r = r[i];
-            let wl = (dry_l * pre).tanh() * post;
-            let wr = (dry_r * pre).tanh() * post;
+            let wl = shape(dry_l);
+            let wr = shape(dry_r);
             self.tone_l += a * (wl - self.tone_l);
             self.tone_r += a * (wr - self.tone_r);
             l[i] = (dry_l * (1.0 - mix) + self.tone_l * mix) * level;
             r[i] = (dry_r * (1.0 - mix) + self.tone_r * mix) * level;
         }
+    }
+}
+
+/// Granular delay-line pitch shifter. `base_delay` is in samples; the two
+/// crossfaded taps advance at `ratio` relative to the input.
+#[derive(Clone)]
+pub struct PitchShift {
+    buf: Vec<f32>,
+    write: usize,
+    phase: f32,
+    offset: f32,
+    ratio: f32,
+    base_delay: f32,
+    grain: usize,
+}
+
+impl PitchShift {
+    pub fn new(
+        ratio: f32,
+        base_delay: f32,
+        grain: usize,
+        offset: f32,
+        buf_len: usize,
+    ) -> Self {
+        Self {
+            buf: vec![0.0; buf_len.max(grain * 2 + 16)],
+            write: 0,
+            phase: 0.0,
+            offset,
+            ratio,
+            base_delay,
+            grain: grain.max(2),
+        }
+    }
+
+    pub fn configure(&mut self, ratio: f32, base_delay: f32) {
+        self.ratio = ratio.clamp(0.25, 4.0);
+        self.base_delay = base_delay.max(1.0);
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+    }
+
+    fn read_frac(&self, pos: f32) -> f32 {
+        let n = self.buf.len();
+        let p = pos.rem_euclid(n as f32);
+        let i0 = p.floor() as usize % n;
+        let i1 = (i0 + 1) % n;
+        let frac = p - p.floor();
+        self.buf[i0] * (1.0 - frac) + self.buf[i1] * frac
+    }
+
+    pub fn process(&mut self, x: f32) -> f32 {
+        let n = self.buf.len();
+        self.buf[self.write] = x;
+        let g = self.grain as f32;
+        let mut out = 0.0;
+        for k in 0..2 {
+            let q = (self.phase + self.offset + 0.5 * k as f32).fract();
+            let gain = (PI * q).sin();
+            let gain = gain * gain;
+            let delay = (self.base_delay + (1.0 - self.ratio) * q * g).max(1.0);
+            let pos = self.write as f32 - delay;
+            out += self.read_frac(pos) * gain;
+        }
+        self.write += 1;
+        if self.write >= n {
+            self.write = 0;
+        }
+        self.phase += 1.0 / g;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        out
     }
 }
 
@@ -193,12 +286,28 @@ const COMB_LEN: [usize; 8] = [1215, 1293, 1390, 1476, 1548, 1623, 1695, 1760];
 const ALLPASS_LEN: [f32; 4] = [605.0, 480.0, 371.0, 245.0];
 const STEREO_SPREAD: usize = 25;
 
+/// Reverse mode delays the dry signal by this fixed swell window so the
+/// rising wet bloom lands on the note.
+const REVERSE_SWELL_SECS: f32 = 0.16;
+
 pub struct Reverb {
     pub settings: ReverbSettings,
     combs_l: Vec<Comb>,
     combs_r: Vec<Comb>,
     aps_l: Vec<Allpass>,
     aps_r: Vec<Allpass>,
+    // reverse mode
+    dry_l: Vec<f32>,
+    dry_r: Vec<f32>,
+    dry_idx: usize,
+    in_env: f32,
+    wet_env: f32,
+    // gated mode
+    gate_left: f32,
+    prev_in_env: f32,
+    // shimmer mode
+    shim_l: PitchShift,
+    shim_r: PitchShift,
 }
 
 impl Reverb {
@@ -215,47 +324,192 @@ impl Reverb {
                 .map(|&n| Allpass::new(n.round() as usize + spread))
                 .collect::<Vec<_>>()
         };
+        let rev_len = (REVERSE_SWELL_SECS * SR as f32) as usize + 8;
+        let grain = 1024usize;
         Self {
             settings,
             combs_l: make_combs(0),
             combs_r: make_combs(STEREO_SPREAD),
             aps_l: make_aps(0),
             aps_r: make_aps(STEREO_SPREAD),
+            dry_l: vec![0.0; rev_len],
+            dry_r: vec![0.0; rev_len],
+            dry_idx: 0,
+            in_env: 0.0,
+            wet_env: 0.0,
+            gate_left: 0.0,
+            prev_in_env: 0.0,
+            // Octave-up wet layer; base delay keeps the read tap behind write.
+            shim_l: PitchShift::new(
+                2.0,
+                grain as f32 + 12.0,
+                grain,
+                0.0,
+                grain * 4 + 16,
+            ),
+            shim_r: PitchShift::new(
+                2.0,
+                grain as f32 + 12.0,
+                grain,
+                0.25,
+                grain * 4 + 16,
+            ),
         }
     }
 
     pub fn set_settings(&mut self, settings: ReverbSettings) {
+        if self.settings.mode != settings.mode {
+            self.reset_mode_state();
+        }
         self.settings = settings;
     }
 
+    fn reset_mode_state(&mut self) {
+        for c in self.combs_l.iter_mut().chain(self.combs_r.iter_mut()) {
+            c.buf.fill(0.0);
+            c.idx = 0;
+            c.store = 0.0;
+        }
+        for a in self.aps_l.iter_mut().chain(self.aps_r.iter_mut()) {
+            a.buf.fill(0.0);
+            a.idx = 0;
+        }
+        self.dry_l.fill(0.0);
+        self.dry_r.fill(0.0);
+        self.dry_idx = 0;
+        self.in_env = 0.0;
+        self.wet_env = 0.0;
+        self.gate_left = 0.0;
+        self.prev_in_env = 0.0;
+        self.shim_l.reset();
+        self.shim_r.reset();
+    }
+
+    fn reverb_sample(&mut self, input: f32, fb: f32, damp: f32) -> (f32, f32) {
+        let mut wl = 0.0;
+        let mut wr = 0.0;
+        for c in self.combs_l.iter_mut() {
+            wl += c.process(input, fb, damp);
+        }
+        for c in self.combs_r.iter_mut() {
+            wr += c.process(input, fb, damp);
+        }
+        for a in self.aps_l.iter_mut() {
+            wl = a.process(wl);
+        }
+        for a in self.aps_r.iter_mut() {
+            wr = a.process(wr);
+        }
+        (wl, wr)
+    }
+
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
-        let s = &self.settings;
-        let mix = s.mix.clamp(0.0, 1.0);
-        if s.bypass || mix <= 0.0001 {
+        let mix = self.settings.mix.clamp(0.0, 1.0);
+        if self.settings.bypass || mix <= 0.0001 {
             return;
         }
-        let fb = 0.55 + s.decay.clamp(0.0, 1.0) * 0.39;
-        let damp = s.damping.clamp(0.0, 1.0) * 0.65;
-        for i in 0..l.len() {
-            let dry_l = l[i];
-            let dry_r = r[i];
-            let input = (dry_l + dry_r) * 0.5 * 0.06;
-            let mut wl = 0.0;
-            let mut wr = 0.0;
-            for c in self.combs_l.iter_mut() {
-                wl += c.process(input, fb, damp);
+        let mode = self.settings.mode;
+        let decay = self.settings.decay.clamp(0.0, 1.0);
+        let fb = 0.55 + decay * 0.39;
+        let damp = self.settings.damping.clamp(0.0, 1.0) * 0.65;
+        match mode {
+            ReverbMode::Hall => {
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    let input = (dry_l + dry_r) * 0.5 * 0.06;
+                    let (wl, wr) = self.reverb_sample(input, fb, damp);
+                    l[i] = dry_l * (1.0 - mix) + wl * mix;
+                    r[i] = dry_r * (1.0 - mix) + wr * mix;
+                }
             }
-            for c in self.combs_r.iter_mut() {
-                wr += c.process(input, fb, damp);
+            ReverbMode::Reverse => {
+                let swell = (REVERSE_SWELL_SECS * SR as f32) as usize;
+                let buf_len = self.dry_l.len();
+                let ramp = 1.0 / swell as f32;
+                let in_att = 1.0 - (-1.0 / (0.004 * SR as f32)).exp();
+                let in_rel = 1.0 - (-1.0 / ((0.12 + decay * 0.45) * SR as f32)).exp();
+                let wet_rel = (-1.0 / ((0.25 + decay * 0.9) * SR as f32)).exp();
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    let input = (dry_l + dry_r) * 0.5 * 0.06;
+                    let (wl, wr) = self.reverb_sample(input, fb, damp);
+                    self.dry_l[self.dry_idx] = dry_l;
+                    self.dry_r[self.dry_idx] = dry_r;
+                    let read_idx = (self.dry_idx + buf_len - swell) % buf_len;
+                    let delayed_l = self.dry_l[read_idx];
+                    let delayed_r = self.dry_r[read_idx];
+                    self.dry_idx = (self.dry_idx + 1) % buf_len;
+
+                    let abs_in = (dry_l.abs() + dry_r.abs()) * 0.5;
+                    if abs_in > self.in_env {
+                        self.in_env += (abs_in - self.in_env) * in_att;
+                    } else {
+                        self.in_env += (abs_in - self.in_env) * in_rel;
+                    }
+                    if self.in_env > 0.002 {
+                        self.wet_env = (self.wet_env + ramp).min(1.0);
+                    } else {
+                        self.wet_env *= wet_rel;
+                        if self.wet_env < 1e-4 {
+                            self.wet_env = 0.0;
+                        }
+                    }
+                    l[i] = delayed_l * (1.0 - mix) + wl * self.wet_env * mix;
+                    r[i] = delayed_r * (1.0 - mix) + wr * self.wet_env * mix;
+                }
             }
-            for a in self.aps_l.iter_mut() {
-                wl = a.process(wl);
+            ReverbMode::Shimmer => {
+                let oct_mix = 0.35 + 0.35 * decay;
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    let input = (dry_l + dry_r) * 0.5 * 0.06;
+                    let (wl, wr) = self.reverb_sample(input, fb, damp);
+                    let sl = self.shim_l.process(wl);
+                    let sr = self.shim_r.process(wr);
+                    let wet_l = wl + sl * oct_mix;
+                    let wet_r = wr + sr * oct_mix;
+                    l[i] = dry_l * (1.0 - mix) + wet_l * mix;
+                    r[i] = dry_r * (1.0 - mix) + wet_r * mix;
+                }
             }
-            for a in self.aps_r.iter_mut() {
-                wr = a.process(wr);
+            ReverbMode::Gated => {
+                let gate_len = (self.settings.gate_seconds() * SR as f32).max(1.0);
+                let fade = 0.015 * SR as f32;
+                let in_rel = 1.0 - (-1.0 / (0.06 * SR as f32)).exp();
+                let threshold = 0.02f32;
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    let input = (dry_l + dry_r) * 0.5 * 0.06;
+                    let (wl, wr) = self.reverb_sample(input, fb, damp);
+                    let abs_in = (dry_l.abs() + dry_r.abs()) * 0.5;
+                    if abs_in > self.in_env {
+                        // Instant peak attack so single transients open the gate.
+                        self.in_env = abs_in;
+                    } else {
+                        self.in_env += (abs_in - self.in_env) * in_rel;
+                    }
+                    if self.in_env > threshold && self.prev_in_env <= threshold {
+                        self.gate_left = gate_len;
+                    }
+                    self.prev_in_env = self.in_env;
+                    let gate = if self.gate_left <= 0.0 {
+                        0.0
+                    } else if self.gate_left < fade {
+                        self.gate_left / fade
+                    } else {
+                        1.0
+                    };
+                    if self.gate_left > 0.0 {
+                        self.gate_left -= 1.0;
+                    }
+                    l[i] = dry_l * (1.0 - mix) + wl * gate * mix;
+                    r[i] = dry_r * (1.0 - mix) + wr * gate * mix;
+                }
             }
-            l[i] = dry_l * (1.0 - mix) + wl * mix;
-            r[i] = dry_r * (1.0 - mix) + wr * mix;
         }
     }
 }
@@ -330,6 +584,214 @@ impl VinylCrackle {
             }
             l[i] += add[0];
             r[i] += add[1];
+        }
+    }
+}
+
+// --------------------------------------------------------------- modulation
+
+const MOD_MAX_DELAY: usize = 4096;
+
+/// Chorus, vibrato, tremolo and tape wobble in one modulation block.
+pub struct Modulation {
+    pub settings: ModSettings,
+    dl: Vec<f32>,
+    dr: Vec<f32>,
+    write: usize,
+    phase: f32,
+    phase2: f32,
+    lp_l: f32,
+    lp_r: f32,
+}
+
+impl Modulation {
+    pub fn new(settings: ModSettings) -> Self {
+        Self {
+            settings,
+            dl: vec![0.0; MOD_MAX_DELAY],
+            dr: vec![0.0; MOD_MAX_DELAY],
+            write: 0,
+            phase: 0.0,
+            phase2: 0.0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+        }
+    }
+
+    pub fn set_settings(&mut self, settings: ModSettings) {
+        if self.settings.mode != settings.mode {
+            self.reset_state();
+        }
+        self.settings = settings;
+    }
+
+    fn reset_state(&mut self) {
+        self.dl.fill(0.0);
+        self.dr.fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+        self.phase2 = 0.0;
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
+    }
+
+    fn read_delay(buf: &[f32], write: usize, delay: f32) -> f32 {
+        let n = buf.len();
+        let pos = (write as f32 - delay.max(0.0)).rem_euclid(n as f32);
+        let i0 = pos.floor() as usize % n;
+        let i1 = (i0 + 1) % n;
+        let frac = pos - pos.floor();
+        buf[i0] * (1.0 - frac) + buf[i1] * frac
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.settings.bypass {
+            return;
+        }
+        let mix = self.settings.mix.clamp(0.0, 1.0);
+        if mix <= 0.0001 {
+            return;
+        }
+        let mode = self.settings.mode;
+        let depth = self.settings.depth.clamp(0.0, 1.0);
+        let inc = self.settings.rate_hz() / SR as f32;
+        let sr = SR as f32;
+        match mode {
+            ModMode::Chorus => {
+                let base = 0.014 * sr;
+                let swing = depth * 0.009 * sr;
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    self.dl[self.write] = dry_l;
+                    self.dr[self.write] = dry_r;
+                    let w = TAU * self.phase;
+                    let dl = base + swing * (0.5 + 0.5 * w.sin());
+                    let dr = base + swing * (0.5 + 0.5 * (w + FRAC_PI_2).sin());
+                    let wl = Self::read_delay(&self.dl, self.write, dl);
+                    let wr = Self::read_delay(&self.dr, self.write, dr);
+                    l[i] = dry_l * (1.0 - mix) + wl * mix;
+                    r[i] = dry_r * (1.0 - mix) + wr * mix;
+                    self.write = (self.write + 1) % MOD_MAX_DELAY;
+                    self.advance(inc);
+                }
+            }
+            ModMode::Vibrato => {
+                let base = 0.006 * sr;
+                let swing = depth * 0.005 * sr;
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    self.dl[self.write] = dry_l;
+                    self.dr[self.write] = dry_r;
+                    let w = TAU * self.phase;
+                    let d = base + swing * (0.5 + 0.5 * w.sin());
+                    let wl = Self::read_delay(&self.dl, self.write, d);
+                    let wr = Self::read_delay(&self.dr, self.write, d);
+                    l[i] = dry_l * (1.0 - mix) + wl * mix;
+                    r[i] = dry_r * (1.0 - mix) + wr * mix;
+                    self.write = (self.write + 1) % MOD_MAX_DELAY;
+                    self.advance(inc);
+                }
+            }
+            ModMode::Tremolo => {
+                for i in 0..l.len() {
+                    let w = TAU * self.phase;
+                    let lfo = 0.5 + 0.5 * w.sin();
+                    let gain = 1.0 - depth * lfo;
+                    l[i] = l[i] * (1.0 - mix) + l[i] * gain * mix;
+                    r[i] = r[i] * (1.0 - mix) + r[i] * gain * mix;
+                    self.advance(inc);
+                }
+            }
+            ModMode::Tape => {
+                let base = 0.007 * sr;
+                let swing = depth * 0.0035 * sr;
+                let a = 1.0 - (-TAU * 7000.0 / sr).exp();
+                let flutter_inc = 6.3 / sr;
+                for i in 0..l.len() {
+                    let dry_l = l[i];
+                    let dry_r = r[i];
+                    self.dl[self.write] = dry_l;
+                    self.dr[self.write] = dry_r;
+                    let w = TAU * self.phase;
+                    let slow = 0.5 + 0.5 * w.sin();
+                    let flutter = (TAU * self.phase2).sin();
+                    let d = base + swing * (0.8 * slow + 0.2 * flutter);
+                    let wl = Self::read_delay(&self.dl, self.write, d);
+                    let wr = Self::read_delay(&self.dr, self.write, d);
+                    self.lp_l += a * (wl - self.lp_l);
+                    self.lp_r += a * (wr - self.lp_r);
+                    l[i] = dry_l * (1.0 - mix) + self.lp_l * mix;
+                    r[i] = dry_r * (1.0 - mix) + self.lp_r * mix;
+                    self.write = (self.write + 1) % MOD_MAX_DELAY;
+                    self.phase2 += flutter_inc;
+                    if self.phase2 >= 1.0 {
+                        self.phase2 -= 1.0;
+                    }
+                    self.advance(inc);
+                }
+            }
+        }
+    }
+
+    fn advance(&mut self, inc: f32) {
+        self.phase += inc;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+    }
+}
+
+// ------------------------------------------------------------ double tracking
+
+/// Tiny delay + detune applied to a doubled track before its effects.
+pub struct DoubleTrack {
+    settings: DoubleSettings,
+    left: PitchShift,
+    right: PitchShift,
+}
+
+impl DoubleTrack {
+    pub fn new(settings: DoubleSettings) -> Self {
+        let grain = 1024usize;
+        let base = DOUBLE_DELAY_MS * SR as f32 / 1000.0;
+        let mut d = Self {
+            settings: settings.clone(),
+            left: PitchShift::new(1.0, base, grain, 0.0, 8192),
+            right: PitchShift::new(1.0, base, grain, 0.13, 8192),
+        };
+        d.configure(&settings);
+        d
+    }
+
+    fn configure(&mut self, settings: &DoubleSettings) {
+        let grain = self.left.grain as f32;
+        let ratio = 2.0f32.powf(settings.detune_cents.clamp(-100.0, 100.0) / 1200.0);
+        let drift = (ratio - 1.0).max(0.0) * grain;
+        let base = (settings.delay_ms.clamp(0.0, 80.0) * SR as f32 / 1000.0)
+            .max(drift + 2.0)
+            .min(7000.0);
+        self.left.configure(ratio, base);
+        self.right.configure(ratio, base);
+    }
+
+    pub fn set_settings(&mut self, settings: DoubleSettings) {
+        if self.settings != settings {
+            self.configure(&settings);
+            self.settings = settings;
+        }
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if !self.settings.active() {
+            return;
+        }
+        for i in 0..l.len() {
+            let xl = l[i];
+            let xr = r[i];
+            l[i] = self.left.process(xl);
+            r[i] = self.right.process(xr);
         }
     }
 }
@@ -774,6 +1236,7 @@ mod tests {
             decay: 0.2,
             damping: 0.5,
             mix: 1.0,
+            ..Default::default()
         });
         let frames = SR as usize * 4;
         let mut l = vec![0.0f32; frames];
@@ -786,6 +1249,181 @@ mod tests {
         assert!(early > 1e-5, "reverb produced no tail: {early}");
         assert!(late < early * 0.05, "tail did not decay: early {early}, late {late}");
         assert!(l.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn pitch_shift_doubles_frequency_and_double_track_delays() {
+        let mut ps = PitchShift::new(2.0, 1036.0, 1024, 0.0, 4096);
+        let mut out = vec![0.0f32; 48000];
+        for (i, s) in out.iter_mut().enumerate() {
+            *s = ps.process((TAU * 440.0 * i as f32 / SR as f32).sin());
+        }
+        let tail = &out[8000..40000];
+        let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let freq = crossings as f32 / (tail.len() as f32 / SR as f32);
+        assert!((freq - 880.0).abs() < 80.0, "shifted freq {freq}");
+
+        let mut d = DoubleTrack::new(DoubleSettings {
+            delay_ms: 14.0,
+            detune_cents: 0.0,
+        });
+        let mut l = vec![0.0f32; 2000];
+        l[0] = 1.0;
+        let mut r = l.clone();
+        d.process(&mut l, &mut r);
+        let peak = l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap();
+        assert!((peak.0 as i32 - 672).abs() <= 2, "double delay peak {}", peak.0);
+        assert!(peak.1.abs() > 0.9);
+
+        let mut d = DoubleTrack::new(DoubleSettings {
+            delay_ms: 14.0,
+            detune_cents: 8.0,
+        });
+        let dry: Vec<f32> = (0..4800)
+            .map(|i| (TAU * 220.0 * i as f32 / SR as f32).sin() * 0.4)
+            .collect();
+        let mut l = dry.clone();
+        let mut r = dry.clone();
+        d.process(&mut l, &mut r);
+        assert!(l.iter().all(|x| x.is_finite()));
+        assert!(l.iter().zip(&dry).any(|(a, b)| (a - b).abs() > 0.01));
+    }
+
+    #[test]
+    fn reverb_modes_produce_distinct_finite_tails() {
+        let n = SR as usize * 3;
+        // Reverse: dry/wet bloom rises through the swell window.
+        let mut rv = Reverb::new(ReverbSettings {
+            bypass: false,
+            decay: 0.5,
+            damping: 0.4,
+            mix: 1.0,
+            mode: ReverbMode::Reverse,
+        });
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        rv.process(&mut l, &mut r);
+        assert!(l.iter().all(|x| x.is_finite()));
+        let early: f32 = l[1200..3500].iter().map(|x| x.abs()).sum();
+        let swell: f32 = l[5000..7600].iter().map(|x| x.abs()).sum();
+        assert!(swell > early, "reverse should swell: early {early}, swell {swell}");
+        // Gated: loud wash inside the gate, silence once the gate closes.
+        let mut rv = Reverb::new(ReverbSettings {
+            bypass: false,
+            decay: 0.5,
+            damping: 0.4,
+            mix: 1.0,
+            mode: ReverbMode::Gated,
+        });
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        rv.process(&mut l, &mut r);
+        let inside: f32 = l[1500..12000].iter().map(|x| x.abs()).fold(0.0, f32::max);
+        let after: f32 = l[SR as usize..].iter().map(|x| x.abs()).fold(0.0, f32::max);
+        assert!(inside > 0.005, "gated reverb too quiet: {inside}");
+        assert!(after < 1e-6, "gate stayed open: {after}");
+        // Shimmer: finite, audible, octave layer stays within range.
+        let mut rv = Reverb::new(ReverbSettings {
+            bypass: false,
+            decay: 0.5,
+            damping: 0.4,
+            mix: 1.0,
+            mode: ReverbMode::Shimmer,
+        });
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        rv.process(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+        let peak = l.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        assert!(peak > 0.002 && peak < 2.0, "shimmer peak {peak}");
+    }
+
+    #[test]
+    fn fuzz_adds_saturation_without_dc_offset() {
+        let silent = vec![0.0f32; 2048];
+        let mut d = Distortion::new(DistortionSettings {
+            bypass: false,
+            fuzz: 1.0,
+            ..Default::default()
+        });
+        let mut l = silent.clone();
+        let mut r = silent.clone();
+        d.process(&mut l, &mut r);
+        assert!(l.iter().all(|x| x.abs() < 1e-9), "fuzz should not add DC");
+        let dry: Vec<f32> = (0..4096)
+            .map(|i| (TAU * 220.0 * i as f32 / SR as f32).sin() * 0.15)
+            .collect();
+        let mut clean = Distortion::new(DistortionSettings {
+            bypass: false,
+            fuzz: 0.0,
+            ..Default::default()
+        });
+        let mut fuzzy = Distortion::new(DistortionSettings {
+            bypass: false,
+            fuzz: 1.0,
+            ..Default::default()
+        });
+        let mut l0 = dry.clone();
+        let mut r0 = dry.clone();
+        let mut l1 = dry.clone();
+        let mut r1 = dry.clone();
+        clean.process(&mut l0, &mut r0);
+        fuzzy.process(&mut l1, &mut r1);
+        assert!(l1.iter().all(|x| x.is_finite() && x.abs() < 2.0));
+        assert!(l1.iter().zip(&l0).any(|(a, b)| (a - b).abs() > 0.02));
+    }
+
+    #[test]
+    fn modulation_modes_shape_sound_and_tremolo_pulses() {
+        let dry: Vec<f32> = (0..4096)
+            .map(|i| (TAU * 330.0 * i as f32 / SR as f32).sin() * 0.25)
+            .collect();
+        let mut m = Modulation::new(ModSettings::default());
+        let mut l = dry.clone();
+        let mut r = dry.clone();
+        m.process(&mut l, &mut r);
+        assert_eq!(l, dry, "modulation bypass must be bit-exact");
+        for mode in ModMode::ALL {
+            let mut m = Modulation::new(ModSettings {
+                bypass: false,
+                mode,
+                rate: 0.5,
+                depth: 0.6,
+                mix: 0.6,
+            });
+            let mut l = dry.clone();
+            let mut r = dry.clone();
+            m.process(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()), "{mode:?} NaN");
+            assert!(
+                l.iter().zip(&dry).any(|(a, b)| (a - b).abs() > 0.005),
+                "{mode:?} did nothing"
+            );
+        }
+        let mut trem = Modulation::new(ModSettings {
+            bypass: false,
+            mode: ModMode::Tremolo,
+            rate: 0.4,
+            depth: 1.0,
+            mix: 1.0,
+        });
+        let n = SR as usize * 2;
+        let mut l = vec![1.0f32; n];
+        let mut r = vec![1.0f32; n];
+        trem.process(&mut l, &mut r);
+        let hi = l.iter().copied().fold(f32::MIN, f32::max);
+        let lo = l.iter().copied().fold(f32::MAX, f32::min);
+        assert!(hi > 0.95 && lo < 0.05, "tremolo range {lo}..{hi}");
     }
 
     #[test]

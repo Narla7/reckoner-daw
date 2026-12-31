@@ -1,4 +1,5 @@
-use crate::model::SR;
+use crate::model::{ROOT_NAMES, SR};
+use std::f32::consts::TAU;
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
@@ -110,6 +111,194 @@ pub fn display_name(path: &Path) -> String {
     name
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectedScale {
+    pub root: u8,
+    pub minor: bool,
+}
+
+impl DetectedScale {
+    pub fn label(&self) -> String {
+        format!(
+            "{} {}",
+            ROOT_NAMES[(self.root % 12) as usize],
+            if self.minor { "minor" } else { "major" }
+        )
+    }
+}
+
+const MAJOR_PROFILE: [f64; 12] = [
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+];
+const MINOR_PROFILE: [f64; 12] = [
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+];
+
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -TAU / len as f32;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let half = len >> 1;
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let nw_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = nw_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
+
+fn profile_corr(chroma: &[f64; 12], profile: &[f64; 12], root: usize) -> f64 {
+    let mut rotated = [0.0f64; 12];
+    for pc in 0..12 {
+        rotated[pc] = profile[(pc + 12 - root) % 12];
+    }
+    let ma = chroma.iter().sum::<f64>() / 12.0;
+    let mb = rotated.iter().sum::<f64>() / 12.0;
+    let (mut num, mut da, mut db) = (0.0, 0.0, 0.0);
+    for i in 0..12 {
+        let x = chroma[i] - ma;
+        let y = rotated[i] - mb;
+        num += x * y;
+        da += x * x;
+        db += y * y;
+    }
+    if da <= 1e-18 || db <= 1e-18 {
+        0.0
+    } else {
+        num / (da * db).sqrt()
+    }
+}
+
+/// Estimate whether the audio is in a major or minor key (never pentatonic).
+/// Uses a chroma profile from spectral peaks and Krumhansl-Kessler key
+/// profiles; returns `None` for silence / unusably short clips.
+pub fn detect_scale(samples: &[f32], sample_rate: u32) -> Option<DetectedScale> {
+    if sample_rate == 0 || samples.len() < 1024 {
+        return None;
+    }
+    const N: usize = 8192;
+    let sr = sample_rate as f32;
+    let mut starts = Vec::new();
+    if samples.len() <= N {
+        starts.push(0usize);
+    } else {
+        let span = samples.len() - N;
+        let count = 128usize.min(((samples.len() - N) / (N / 2)).max(1) + 1);
+        if count <= 1 {
+            starts.push(span / 2);
+        } else {
+            for k in 0..count {
+                starts.push(k * span / (count - 1));
+            }
+        }
+    }
+    let window: Vec<f32> = (0..N)
+        .map(|i| 0.5 - 0.5 * (TAU * i as f32 / N as f32).cos())
+        .collect();
+    let fmin = 65.0f32;
+    let fmax = 2100.0f32;
+    let kmin = ((fmin * N as f32 / sr).ceil() as usize).max(1);
+    let kmax = ((fmax * N as f32 / sr).floor() as usize).min(N / 2 - 1);
+    let mut chroma = [0.0f64; 12];
+    let mut bass_chroma = [0.0f64; 12];
+    let bass_kmax = ((350.0f32 * N as f32 / sr).floor() as usize).min(N / 2 - 1);
+    let mut re = vec![0.0f32; N];
+    let mut im = vec![0.0f32; N];
+    let mut used = 0usize;
+    for &start in &starts {
+        re.fill(0.0);
+        im.fill(0.0);
+        let mut energy = 0.0f32;
+        for i in 0..N {
+            let s = samples.get(start + i).copied().unwrap_or(0.0);
+            energy += s * s;
+            re[i] = s * window[i];
+        }
+        if (energy / N as f32).sqrt() < 1e-4 {
+            continue;
+        }
+        fft(&mut re, &mut im);
+        for k in kmin..=kmax {
+            let mag2 = re[k] * re[k] + im[k] * im[k];
+            if mag2 <= 1e-12 {
+                continue;
+            }
+            let freq = k as f32 * sr / N as f32;
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            let pc = ((midi.round() as i32 % 12) + 12) % 12;
+            // Lower-to-mid frequencies carry the harmonic root weight; keep
+            // high harmonics present without letting them dominate.
+            let weight = 1.0 / (freq.sqrt().max(1.0));
+            let mag = mag2.sqrt();
+            chroma[pc as usize] += (mag * weight) as f64;
+            if k >= kmin && k <= bass_kmax {
+                bass_chroma[pc as usize] += mag as f64;
+            }
+        }
+        used += 1;
+    }
+    if used == 0 {
+        return None;
+    }
+    let bass_sum: f64 = bass_chroma.iter().sum();
+    let mut best = (f64::NEG_INFINITY, 0u8, false);
+    for root in 0..12 {
+        // Small bass-root prior: the lowest notes usually anchor the tonic.
+        let bass_bonus = if bass_sum > 1e-12 {
+            0.12 * (bass_chroma[root] / bass_sum)
+        } else {
+            0.0
+        };
+        let maj = profile_corr(&chroma, &MAJOR_PROFILE, root) + bass_bonus;
+        if maj > best.0 {
+            best = (maj, root as u8, false);
+        }
+        let min = profile_corr(&chroma, &MINOR_PROFILE, root) + bass_bonus;
+        if min > best.0 {
+            best = (min, root as u8, true);
+        }
+    }
+    if !best.0.is_finite() {
+        None
+    } else {
+        Some(DetectedScale {
+            root: best.1,
+            minor: best.2,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +354,102 @@ mod tests {
         let bad = dir.join("bad.mp3");
         std::fs::write(&bad, b"not audio").unwrap();
         assert!(load_audio_file(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synth_chords(chords: &[&[f32]], hold_secs: f32, sr: u32) -> Vec<f32> {
+        let per = (hold_secs * sr as f32) as usize;
+        let mut out = Vec::with_capacity(per * chords.len());
+        for chord in chords {
+            for i in 0..per {
+                let t = i as f32 / sr as f32;
+                let attack = (i as f32 / (0.02 * sr as f32)).min(1.0);
+                let release = ((per - i) as f32 / (0.05 * sr as f32)).min(1.0);
+                let mut s = 0.0f32;
+                for &f in *chord {
+                    s += (TAU * f * t).sin();
+                    s += 0.5 * (TAU * 2.0 * f * t).sin();
+                    s += 0.25 * (TAU * 3.0 * f * t).sin();
+                }
+                out.push(s / (chord.len() as f32 * 2.0) * attack * release);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn detects_c_major_and_gb_minor_never_pentatonic() {
+        // C major progression: C - F - G.
+        let c_major = synth_chords(
+            &[
+                &[261.63, 329.63, 392.00],
+                &[349.23, 440.00, 523.25],
+                &[392.00, 493.88, 587.33],
+            ],
+            0.6,
+            48000,
+        );
+        let key = detect_scale(&c_major, 48000).expect("C major key");
+        assert_eq!(key.label(), "C major");
+        assert!(!key.label().contains("pentatonic"));
+
+        // F#/Gb minor progression: F#m - A - D (Gb minor spelled with flats).
+        let gb_minor = synth_chords(
+            &[
+                &[369.99, 440.00, 554.37],
+                &[440.00, 554.37, 659.25],
+                &[293.66, 369.99, 440.00],
+            ],
+            0.6,
+            48000,
+        );
+        let key = detect_scale(&gb_minor, 48000).expect("Gb minor key");
+        assert_eq!(key.label(), "Gb minor");
+        assert_eq!(key.root, 6);
+        assert!(key.minor);
+
+        // A minor progression should not be mistaken for its relative major.
+        let a_minor = synth_chords(
+            &[
+                &[220.00, 261.63, 329.63],
+                &[349.23, 440.00, 523.25],
+                &[392.00, 493.88, 587.33],
+            ],
+            0.6,
+            48000,
+        );
+        let key = detect_scale(&a_minor, 48000).expect("A minor key");
+        assert_eq!(key.label(), "A minor");
+
+        // Pentatonic-sounding material still reports a major/minor key, never pentatonic.
+        let c_pent = synth_chords(&[&[261.63, 293.66, 329.63, 392.00, 440.00]], 1.0, 48000);
+        let label = detect_scale(&c_pent, 48000).unwrap().label();
+        assert!(label == "C major" || label == "A minor", "pentatonic input → {label}");
+        assert!(!label.contains("pentatonic"));
+
+        // Silence has no detectable key.
+        assert!(detect_scale(&vec![0.0f32; 48000], 48000).is_none());
+    }
+
+    #[test]
+    fn wav_import_pipeline_reports_major_and_minor_keys() {
+        let dir = std::env::temp_dir().join(format!("daw-key-wav-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut check = |name: &str, freqs: &[f32], expect: &str| {
+            let samples = synth_chords(&[freqs], 1.0, 48000);
+            let frames: Vec<Vec<i16>> = samples
+                .iter()
+                .map(|s| vec![(s.clamp(-1.0, 1.0) * 30000.0) as i16])
+                .collect();
+            let path = dir.join(format!("{name}.wav"));
+            write_wav(&path, 48000, 1, &frames);
+            let decoded = load_audio_file(&path).unwrap();
+            let key = detect_scale(&decoded, SR).unwrap();
+            assert_eq!(key.label(), expect);
+        };
+        // C major chord and Gb minor chord written as actual WAV files and decoded.
+        check("c-major", &[261.63, 329.63, 392.00], "C major");
+        check("gb-minor", &[369.99, 440.00, 554.37], "Gb minor");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
