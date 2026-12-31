@@ -1,9 +1,10 @@
 use crate::dsp::{
-    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, VinylCrackle, pan_gains,
+    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, TrackPitch, VinylCrackle,
+    pan_gains,
 };
 use crate::model::{
     ClipKind, DoubleSettings, EqSettings, InstrumentKind, ModSettings, Note, Project,
-    ReverbSettings, SR, TrackId, TrackKind, VinylSettings,
+    ReverbSettings, SR, TrackId, TrackKind, VinylSettings, transpose_pitch,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -45,6 +46,7 @@ pub struct TrackPlan {
     pub vinyl: VinylSettings,
     pub modulation: ModSettings,
     pub double: DoubleSettings,
+    pub transpose: i32,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub audio: Vec<AudioItem>,
     pub notes: Vec<NoteItem>,
@@ -61,6 +63,7 @@ impl PlaybackPlan {
         for t in &project.tracks {
             let mut audio = Vec::new();
             let mut notes = Vec::new();
+            let transpose = t.transpose.clamp(-12, 12);
             for c in project.track_clips(t.id) {
                 match &c.kind {
                     ClipKind::Audio {
@@ -87,7 +90,7 @@ impl PlaybackPlan {
                             notes.push(NoteItem {
                                 start: c.start + n.start,
                                 end: c.start + n.start + n.len,
-                                pitch: n.pitch,
+                                pitch: transpose_pitch(n.pitch, transpose),
                             });
                         }
                     }
@@ -104,6 +107,7 @@ impl PlaybackPlan {
                 vinyl: t.vinyl.clone(),
                 modulation: t.modulation.clone(),
                 double: t.double.clone(),
+                transpose,
                 instrument: t.instrument().map(|k| (k, t.params)),
                 audio,
                 notes,
@@ -125,6 +129,7 @@ pub struct LiveTrackSpec {
     pub vinyl: VinylSettings,
     pub modulation: ModSettings,
     pub double: DoubleSettings,
+    pub transpose: i32,
     pub instrument: Option<(InstrumentKind, [f32; 3])>,
     pub monitor: bool,
     pub preview: bool,
@@ -189,6 +194,7 @@ struct RtTrack {
     vinyl: VinylCrackle,
     modulation: Modulation,
     double: DoubleTrack,
+    pitch: TrackPitch,
     instrument: Option<Instrument>,
     audio: Vec<AudioItem>,
     notes: Vec<NoteItem>,
@@ -216,6 +222,13 @@ impl RtTransport {
                         }
                     }
                 }
+                // Instrument notes are transposed in the plan; audio tracks are
+                // shifted by the granular TrackPitch stage.
+                let transpose = if instrument.is_some() {
+                    0
+                } else {
+                    tp.transpose.clamp(-12, 12)
+                };
                 RtTrack {
                     id: tp.track_id,
                     gain: tp.gain,
@@ -227,6 +240,7 @@ impl RtTransport {
                     vinyl: VinylCrackle::new(tp.vinyl.clone()),
                     modulation: Modulation::new(tp.modulation.clone()),
                     double: DoubleTrack::new(tp.double.clone()),
+                    pitch: TrackPitch::new(transpose),
                     instrument,
                     audio: tp.audio.clone(),
                     notes: tp.notes.clone(),
@@ -247,6 +261,7 @@ struct Preview {
     vinyl: VinylCrackle,
     modulation: Modulation,
     double: DoubleTrack,
+    pitch: TrackPitch,
 }
 
 impl Preview {
@@ -256,6 +271,11 @@ impl Preview {
             inst.set_params(p);
             inst
         });
+        let transpose = if instrument.is_some() {
+            0
+        } else {
+            spec.transpose.clamp(-12, 12)
+        };
         Self {
             eq: GraphicEq::new(spec.eq.clone()),
             dist: Distortion::new(spec.dist.clone()),
@@ -263,6 +283,7 @@ impl Preview {
             vinyl: VinylCrackle::new(spec.vinyl.clone()),
             modulation: Modulation::new(spec.modulation.clone()),
             double: DoubleTrack::new(spec.double.clone()),
+            pitch: TrackPitch::new(transpose),
             instrument,
             spec,
         }
@@ -283,6 +304,12 @@ impl Preview {
             self.vinyl.set_settings(spec.vinyl.clone());
             self.modulation.set_settings(spec.modulation.clone());
             self.double.set_settings(spec.double.clone());
+            let transpose = if self.instrument.is_some() {
+                0
+            } else {
+                spec.transpose.clamp(-12, 12)
+            };
+            self.pitch.set_semitones(transpose);
             self.spec = spec;
         }
     }
@@ -445,6 +472,12 @@ impl Engine {
                             rt.vinyl.set_settings(spec.vinyl.clone());
                             rt.modulation.set_settings(spec.modulation.clone());
                             rt.double.set_settings(spec.double.clone());
+                            let transpose = if rt.instrument.is_some() {
+                                0
+                            } else {
+                                spec.transpose.clamp(-12, 12)
+                            };
+                            rt.pitch.set_semitones(transpose);
                             if let (Some(inst), Some((_, p))) = (rt.instrument.as_mut(), spec.instrument) {
                                 inst.set_params(p);
                             }
@@ -463,8 +496,13 @@ impl Engine {
                         .map(|r| r.kind == RecordKind::Instrument && r.track == self.preview.as_ref().map(|p| p.spec.track_id).unwrap_or(0))
                         .unwrap_or(false);
                 if let Some(p) = self.preview.as_mut() {
+                    let played = if p.instrument.is_some() {
+                        transpose_pitch(pitch, p.spec.transpose.clamp(-12, 12))
+                    } else {
+                        pitch
+                    };
                     if let Some(i) = p.instrument.as_mut() {
-                        i.note_on(pitch);
+                        i.note_on(played);
                     }
                 }
                 if recording_here {
@@ -476,8 +514,13 @@ impl Engine {
             }
             EngineCommand::NoteOff { pitch } => {
                 if let Some(p) = self.preview.as_mut() {
+                    let played = if p.instrument.is_some() {
+                        transpose_pitch(pitch, p.spec.transpose.clamp(-12, 12))
+                    } else {
+                        pitch
+                    };
                     if let Some(i) = p.instrument.as_mut() {
-                        i.note_off(pitch);
+                        i.note_off(played);
                     }
                 }
                 if self.state == ST_RECORDING {
@@ -577,6 +620,7 @@ impl Engine {
                         r[i] += mono[i];
                     }
                 }
+                rt.pitch.process(&mut l, &mut r);
                 rt.double.process(&mut l, &mut r);
                 rt.eq.process(&mut l, &mut r);
                 rt.dist.process(&mut l, &mut r);
@@ -608,6 +652,7 @@ impl Engine {
                     l[i] = mono[i];
                     r[i] = mono[i];
                 }
+                p.pitch.process(&mut l, &mut r);
                 p.double.process(&mut l, &mut r);
                 p.eq.process(&mut l, &mut r);
                 p.dist.process(&mut l, &mut r);
@@ -794,6 +839,7 @@ mod tests {
             vinyl: track.vinyl.clone(),
             modulation: track.modulation.clone(),
             double: track.double.clone(),
+            transpose: track.transpose.clamp(-12, 12),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: false,
             preview,
@@ -958,6 +1004,85 @@ mod tests {
         // Centre is unity on both sides.
         let (l, r) = pan_gains(0.0);
         assert!((l - 1.0).abs() < 1e-4 && (r - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playback_plan_applies_track_transpose() {
+        let mut p = Project::default();
+        p.tracks[0].transpose = -3;
+        p.tracks[1].transpose = 5;
+        let inst = p.tracks[1].id;
+        p.clips.push(Clip {
+            id: 900,
+            track: inst,
+            start: 0,
+            dur: 4800,
+            kind: ClipKind::Instrument {
+                notes: vec![Note {
+                    pitch: 60,
+                    start: 0,
+                    len: 2400,
+                }],
+            },
+        });
+        let takes = std::collections::HashMap::new();
+        let plan = PlaybackPlan::from_project(&p, &takes);
+        assert_eq!(plan.tracks[0].transpose, -3);
+        assert_eq!(plan.tracks[1].transpose, 5);
+        assert_eq!(plan.tracks[1].notes[0].pitch, 65);
+    }
+
+    #[test]
+    fn engine_plays_transposed_audio_track() {
+        let (mut e, cmds, _input, _rx) = test_engine();
+        let mut p = Project::default();
+        p.tracks[0].gain = 1.0;
+        p.tracks[0].transpose = 12;
+        let take: Vec<f32> = (0..48000)
+            .map(|i| (i as f32 * 0.0576).sin() * 0.4)
+            .collect();
+        p.clips.push(Clip {
+            id: 700,
+            track: p.tracks[0].id,
+            start: 0,
+            dur: 48000,
+            kind: ClipKind::Audio {
+                take: 9,
+                src_start: 0,
+                reversed: false,
+            },
+        });
+        let mut takes = std::collections::HashMap::new();
+        takes.insert(9u64, Arc::new(take));
+        let plan = Arc::new(PlaybackPlan::from_project(&p, &takes));
+        cmds.push(EngineCommand::SetMasterGain(1.0)).unwrap();
+        cmds.push(EngineCommand::Play { from: 0, plan }).unwrap();
+        let mut block = vec![0.0f32; 48000 * 2];
+        e.render(&mut block, 2);
+        let left: Vec<f32> = block.chunks(2).map(|f| f[0]).collect();
+        let tail = &left[12000..42000];
+        let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let freq = crossings as f32 / (tail.len() as f32 / SR as f32);
+        assert!((freq - 880.0).abs() < 60.0, "transposed track freq {freq}");
+    }
+
+    #[test]
+    fn engine_transposes_live_preview_instrument_notes() {
+        let run = |transpose: i32, pitch: u8| -> Vec<f32> {
+            let (mut e, cmds, _input, _rx) = test_engine();
+            let mut p = Project::default();
+            p.tracks[1].transpose = transpose;
+            let keys = p.tracks[1].clone();
+            cmds.push(EngineCommand::UpdateTrack(spec_for(&keys, true))).unwrap();
+            cmds.push(EngineCommand::NoteOn { pitch }).unwrap();
+            let mut block = vec![0.0f32; 1024 * 2];
+            e.render(&mut block, 2);
+            block
+        };
+        let shifted = run(2, 60);
+        let direct = run(0, 62);
+        assert!(shifted.iter().any(|x| x.abs() > 0.01));
+        assert_eq!(shifted, direct, "preview transpose should match playing the shifted pitch");
     }
 
     #[test]

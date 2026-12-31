@@ -30,6 +30,17 @@ backend, falls back to ALSA).
   applied before its effect chain. Tracks show a `double-tracked · 14 ms · +8 ct`
   line with a `clear` button to remove the delay/detune. Playback, preview and WAV
   export all include the double-tracking delay and detune.
+- **Track transpose:** every track has a `transpose` control in the inspector with
+  `-12`, `-1`, `0`, `+1`, `+12` semitone buttons (range −12…+12) and a readout such
+  as `+2 semitones · C→D`. It moves the whole track from one key to another —
+  e.g. C major to D major is `+2`. On **instrument** tracks every clip note and
+  live keyboard preview shifts non-destructively (MIDI notes stay as written, so
+  changing transpose back restores them; recorded notes keep their raw pitch and
+  play back shifted). On **audio** tracks a stereo granular pitch shifter shifts
+  the audio while preserving clip timing. Transpose affects live playback,
+  keyboard/input preview and WAV export, persists with the project, is undoable,
+  and is kept by duplicate / double-track. Transpose buttons are disabled while
+  playing or recording (stop first).
 - **Import:** the `import` toolbar button (or `Ctrl+I`) opens a built-in audio
   file browser — it does not depend on xdg-desktop-portal or an external file
   dialog, so it works under Hyprland/KDE/Dolphin setups where the portal picker
@@ -191,6 +202,10 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 - Reverse reverb delays the dry signal by 160 ms to make the swell land on the note;
   WAV scale detection is a best-effort major/minor estimate (never pentatonic) and is
   intentionally not applied to MP3/FLAC/OGG imports.
+- Audio-track transpose uses a granular stereo pitch shifter (timing preserved, not
+  a phase vocoder): small-to-moderate key shifts are tight, octave shifts smear more,
+  and shifter latency is not compensated (roughly 5 ms average at +2 semitones, up
+  to ~43 ms average / ~85 ms peak at ±12). Instrument transpose is sample-exact.
 - Reckoner OS packaging (Chromium/Python not needed anymore; Rust toolchain + build
   deps would be) is not wired into `install.sh` yet.
 
@@ -210,5 +225,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 32 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track DSP, WAV major/minor scale detection, dropped-file filtering, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export with new FX, engine, storage
+cd ~/Projects/daw && cargo test --release    # 37 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track/track-pitch DSP, WAV major/minor scale detection, dropped-file filtering, audio import decoding/resampling, track duplicate/pan/transpose, explicit-path WAV export with new FX, engine/preview transpose, storage
 ```

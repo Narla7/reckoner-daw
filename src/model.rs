@@ -473,6 +473,14 @@ pub struct Track {
     pub modulation: ModSettings,
     #[serde(default)]
     pub double: DoubleSettings,
+    /// Whole-track chromatic transposition in semitones, -12..=12.
+    #[serde(default)]
+    pub transpose: i32,
+}
+
+/// Shift a MIDI pitch by `semitones`, clamped to the legal 0..=127 range.
+pub fn transpose_pitch(pitch: u8, semitones: i32) -> u8 {
+    (pitch as i32 + semitones).clamp(0, 127) as u8
 }
 
 impl Track {
@@ -634,6 +642,7 @@ impl Project {
             eq: EqSettings::default(),
             modulation: ModSettings::default(),
             double: DoubleSettings::default(),
+            transpose: 0,
         });
         self.active = Some(id);
         id
@@ -1088,6 +1097,7 @@ mod tests {
         assert!(!t.double.active());
         assert_eq!(t.reverb.mode, ReverbMode::Hall);
         assert_eq!(t.distortion.fuzz, 0.0);
+        assert_eq!(t.transpose, 0);
     }
 
     #[test]
@@ -1100,6 +1110,7 @@ mod tests {
         t.pan = -0.6;
         t.params = [0.1, 0.2, 0.3];
         t.vinyl.bypass = false;
+        t.transpose = -3;
         p.clips.push(Clip {
             id: 0,
             track: src,
@@ -1121,6 +1132,7 @@ mod tests {
         assert!((copy.pan + 0.6).abs() < 1e-6);
         assert_eq!(copy.params, [0.1, 0.2, 0.3]);
         assert!(!copy.vinyl.bypass);
+        assert_eq!(copy.transpose, -3);
         let copies: Vec<_> = p.track_clips(new_id).collect();
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].start, 100);

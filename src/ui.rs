@@ -413,6 +413,7 @@ impl DawApp {
             vinyl: track.vinyl.clone(),
             modulation: track.modulation.clone(),
             double: track.double.clone(),
+            transpose: track.transpose.clamp(-12, 12),
             instrument: track.instrument().map(|k| (k, track.params)),
             monitor: self.monitor
                 && preview
@@ -757,6 +758,42 @@ impl DawApp {
         self.push_spec(id, active);
         self.save();
         self.set_status("double-tracking cleared");
+    }
+
+    /// Transpose one track by semitones (−12..=+12). Instrument notes are
+    /// shifted non-destructively; audio tracks are pitch-shifted preserving
+    /// clip timing.
+    fn set_transpose(&mut self, id: TrackId, semitones: i32) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before transposing tracks");
+            return;
+        }
+        let Some(track) = self.project.track(id) else {
+            return;
+        };
+        let next = semitones.clamp(-12, 12);
+        if track.transpose == next {
+            return;
+        }
+        let is_audio = track.is_audio();
+        let name = track.name.clone();
+        self.release_all_notes();
+        self.snapshot();
+        if let Some(t) = self.project.track_mut(id) {
+            t.transpose = next;
+        }
+        let active = self.project.active == Some(id);
+        self.push_spec(id, active);
+        self.save();
+        let kind = if is_audio {
+            "audio pitch-shifted"
+        } else {
+            "instrument notes shifted"
+        };
+        self.set_status(format!(
+            "transposed {name} → {} · {kind}",
+            transpose_label(next)
+        ));
     }
 
     // ------------------------------------------------------------ midi editor
@@ -2537,6 +2574,9 @@ fn normalize_project(p: &mut Project) {
     if p.armed.map(|id| p.track(id).is_none()).unwrap_or(false) {
         p.armed = None;
     }
+    for t in &mut p.tracks {
+        t.transpose = t.transpose.clamp(-12, 12);
+    }
     p.scale_root %= 12;
 }
 
@@ -2576,6 +2616,17 @@ fn fmt_time(frames: u64) -> String {
     let mins = (secs / 60.0) as u64;
     let s = secs - mins as f64 * 60.0;
     format!("{mins:02}:{s:04.1}")
+}
+
+fn transpose_label(semitones: i32) -> String {
+    let s = semitones.clamp(-12, 12);
+    if s == 0 {
+        "0 semitones".to_string()
+    } else if s.abs() == 12 {
+        format!("{s:+} semitones · octave")
+    } else {
+        format!("{s:+} semitones · C→{}", ROOT_NAMES[s.rem_euclid(12) as usize])
+    }
 }
 
 fn nice_path(path: &Path) -> String {
@@ -3892,6 +3943,87 @@ impl Render for DawApp {
                         )),
                 );
             }
+            // whole-track transposition: instrument notes shift, audio is pitch-shifted
+            let tr = t.transpose.clamp(-12, 12);
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .h(px(16.0))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(MUTED()))
+                            .child("transpose"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if tr == 0 { MUTED() } else { ACCENT() }))
+                            .child(transpose_label(tr)),
+                    ),
+            );
+            let mut tr_btns: Vec<gpui::AnyElement> = Vec::new();
+            for (i, (label, delta, absolute)) in [
+                ("-12", -12, false),
+                ("-1", -1, false),
+                ("0", 0, true),
+                ("+1", 1, false),
+                ("+12", 12, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let target = if absolute {
+                    0
+                } else {
+                    (tr + delta).clamp(-12, 12)
+                };
+                let enabled = can_edit && target != tr;
+                let active = absolute && tr == 0;
+                let mut b = div()
+                    .id(("trbtn", (tid as usize) * 8 + i))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(19.0))
+                    .px(px(2.0))
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT() } else { BORDER() }))
+                    .bg(rgb(if active { HOVER() } else { ROW() }))
+                    .text_size(px(9.5))
+                    .text_color(rgb(if active {
+                        FG()
+                    } else if !enabled {
+                        BORDER()
+                    } else {
+                        MUTED()
+                    }))
+                    .child(label);
+                if enabled {
+                    b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER()))).on_click(cx.listener(
+                        move |this, _ev: &ClickEvent, _window, cx| {
+                            this.set_transpose(tid, target);
+                            cx.notify();
+                        },
+                    ));
+                }
+                tr_btns.push(b.into_any_element());
+            }
+            insp_children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(3.0))
+                    .w_full()
+                    .children(tr_btns),
+            );
             if let TrackKind::Instrument(kind) = t.kind {
                 let mut inst_btns: Vec<gpui::AnyElement> = Vec::new();
                 for (i, k) in InstrumentKind::ALL.iter().enumerate() {

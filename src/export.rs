@@ -1,8 +1,8 @@
 use crate::dsp::{
-    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, VinylCrackle, pan_gains,
+    Distortion, DoubleTrack, GraphicEq, Instrument, Modulation, Reverb, TrackPitch, VinylCrackle,
+    pan_gains,
 };
-use crate::model::{ClipKind, TrackKind, SR};
-use crate::model::Project;
+use crate::model::{ClipKind, Project, SR, TrackKind, transpose_pitch};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
@@ -20,7 +20,15 @@ pub fn render_mix(
         .tracks
         .iter()
         .filter(|t| !t.muted)
-        .map(|t| t.double.tail_seconds() + t.reverb.tail_seconds())
+        .map(|t| {
+            let pitch_tail = if matches!(&t.kind, TrackKind::Audio) && t.transpose.clamp(-12, 12) != 0
+            {
+                0.09
+            } else {
+                0.0
+            };
+            t.double.tail_seconds() + t.reverb.tail_seconds() + pitch_tail
+        })
         .fold(0.0f32, f32::max);
     let tail_frames = (tail_secs * SR as f32).ceil() as u64;
     let total = if end == 0 { 0 } else { (end + tail_frames) as usize };
@@ -33,6 +41,7 @@ pub fn render_mix(
         if t.muted || t.gain <= 0.0001 {
             continue;
         }
+        let transpose = t.transpose.clamp(-12, 12);
         let mut l = vec![0.0f32; total];
         let mut r = vec![0.0f32; total];
         match &t.kind {
@@ -70,7 +79,11 @@ pub fn render_mix(
                 for c in project.track_clips(t.id) {
                     if let ClipKind::Instrument { notes: ns } = &c.kind {
                         for n in ns {
-                            notes.push((c.start + n.start, c.start + n.start + n.len, n.pitch));
+                            notes.push((
+                                c.start + n.start,
+                                c.start + n.start + n.len,
+                                transpose_pitch(n.pitch, transpose),
+                            ));
                         }
                     }
                 }
@@ -103,6 +116,10 @@ pub fn render_mix(
                     pos += frames as u64;
                 }
             }
+        }
+        if t.is_audio() {
+            let mut pitch = TrackPitch::new(transpose);
+            pitch.process(&mut l, &mut r);
         }
         let mut double = DoubleTrack::new(t.double.clone());
         double.process(&mut l, &mut r);
@@ -331,6 +348,75 @@ mod tests {
         });
         let (l, _) = render_mix(&p3, &takes, 0.8);
         assert!(l.iter().any(|x| x.abs() > 0.01));
+    }
+
+    #[test]
+    fn transpose_shifts_instrument_notes_and_audio_pitch() {
+        let takes = HashMap::new();
+        let make_inst = |pitch: u8, transpose: i32| {
+            let mut p = Project::default();
+            p.tracks[0].muted = true;
+            let t = &mut p.tracks[1];
+            t.kind = TrackKind::Instrument(InstrumentKind::Synth);
+            t.transpose = transpose;
+            t.gain = 1.0;
+            p.clips.push(Clip {
+                id: 1,
+                track: t.id,
+                start: 0,
+                dur: 24000,
+                kind: CK::Instrument {
+                    notes: vec![Note {
+                        pitch,
+                        start: 0,
+                        len: 20000,
+                    }],
+                },
+            });
+            p
+        };
+        // Shifting C4 up 2 semitones sounds identical to writing D4 directly.
+        let up = make_inst(60, 2);
+        let direct = make_inst(62, 0);
+        let (al, ar) = render_mix(&up, &takes, 1.0);
+        let (bl, br) = render_mix(&direct, &takes, 1.0);
+        assert_eq!(al.len(), bl.len());
+        assert!(al.iter().chain(&ar).all(|x| x.is_finite()));
+        assert!(al.iter().zip(&bl).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(ar.iter().zip(&br).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(al.iter().any(|x| x.abs() > 0.01));
+
+        // Audio tracks are pitch-shifted in place and get a short shifter tail.
+        let mut pa = Project::default();
+        pa.tracks[0].gain = 1.0;
+        let take: Arc<Vec<f32>> = Arc::new(
+            (0..24000)
+                .map(|i| (i as f32 * 0.0576).sin() * 0.3)
+                .collect(),
+        );
+        let mut takes2 = HashMap::new();
+        takes2.insert(1u64, take);
+        pa.clips.push(Clip {
+            id: 2,
+            track: pa.tracks[0].id,
+            start: 0,
+            dur: 24000,
+            kind: CK::Audio {
+                take: 1,
+                src_start: 0,
+                reversed: false,
+            },
+        });
+        let (dry, _) = render_mix(&pa, &takes2, 1.0);
+        pa.tracks[0].transpose = 2;
+        let (shifted, _) = render_mix(&pa, &takes2, 1.0);
+        assert!(shifted.iter().all(|x| x.is_finite()));
+        assert!(shifted.len() > dry.len(), "audio transpose tail missing");
+        let n = dry.len().min(shifted.len());
+        assert!(
+            (0..n).any(|i| (shifted[i] - dry[i]).abs() > 0.01),
+            "audio transpose had no effect"
+        );
     }
 
     #[test]

@@ -796,6 +796,119 @@ impl DoubleTrack {
     }
 }
 
+pub struct TrackPitch {
+    semitones: i32,
+    ratio: f32,
+    base_start: f32,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    write: usize,
+    counter: usize,
+    ages: [usize; 2],
+}
+
+const TRACK_PITCH_GRAIN: usize = 4096;
+const TRACK_PITCH_OVERLAP: usize = 512;
+const TRACK_PITCH_HOP: usize = TRACK_PITCH_GRAIN - TRACK_PITCH_OVERLAP;
+const TRACK_PITCH_BUF: usize = 8192;
+
+impl TrackPitch {
+    pub fn new(semitones: i32) -> Self {
+        let mut p = Self {
+            semitones: i32::MIN,
+            ratio: 1.0,
+            base_start: 4.0,
+            buf_l: vec![0.0; TRACK_PITCH_BUF],
+            buf_r: vec![0.0; TRACK_PITCH_BUF],
+            write: 0,
+            counter: 0,
+            ages: [usize::MAX; 2],
+        };
+        p.set_semitones(semitones);
+        p
+    }
+
+    pub fn set_semitones(&mut self, semitones: i32) {
+        let s = semitones.clamp(-12, 12);
+        if s == self.semitones {
+            return;
+        }
+        self.semitones = s;
+        self.ratio = 2.0f32.powf(s as f32 / 12.0);
+        // Delay sweep stays in [4, base_start] for upward shifts, and
+        // [4, 4 + drift] for downward shifts.
+        self.base_start =
+            4.0 + (self.ratio - 1.0).max(0.0) * TRACK_PITCH_GRAIN as f32;
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write = 0;
+        self.counter = 0;
+        self.ages = [usize::MAX; 2];
+    }
+
+    fn tap(buf: &[f32], write: usize, delay: f32) -> f32 {
+        let n = buf.len();
+        let pos = (write as f32 - delay.max(0.0)).rem_euclid(n as f32);
+        let i0 = pos.floor() as usize % n;
+        let i1 = (i0 + 1) % n;
+        let frac = pos - pos.floor();
+        buf[i0] * (1.0 - frac) + buf[i1] * frac
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        if self.semitones == 0 {
+            return;
+        }
+        let overlap = TRACK_PITCH_OVERLAP as f32;
+        let hop = TRACK_PITCH_HOP as f32;
+        let grain = TRACK_PITCH_GRAIN;
+        for i in 0..l.len() {
+            self.buf_l[self.write] = l[i];
+            self.buf_r[self.write] = r[i];
+            if self.counter == 0 {
+                if let Some(slot) = self.ages.iter_mut().find(|a| **a == usize::MAX) {
+                    *slot = 0;
+                }
+            }
+            let mut yl = 0.0f32;
+            let mut yr = 0.0f32;
+            for slot in 0..2 {
+                let age = self.ages[slot];
+                if age == usize::MAX {
+                    continue;
+                }
+                let gain = if age < TRACK_PITCH_OVERLAP {
+                    0.5 - 0.5 * (PI * age as f32 / overlap).cos()
+                } else if (age as f32) < hop {
+                    1.0
+                } else if age < grain {
+                    0.5 + 0.5 * (PI * (age as f32 - hop) / overlap).cos()
+                } else {
+                    0.0
+                };
+                let delay = self.base_start + (1.0 - self.ratio) * age as f32;
+                yl += Self::tap(&self.buf_l, self.write, delay) * gain;
+                yr += Self::tap(&self.buf_r, self.write, delay) * gain;
+                self.ages[slot] = if age + 1 >= grain {
+                    usize::MAX
+                } else {
+                    age + 1
+                };
+            }
+            l[i] = yl;
+            r[i] = yr;
+            self.write += 1;
+            if self.write >= TRACK_PITCH_BUF {
+                self.write = 0;
+            }
+            self.counter += 1;
+            if self.counter >= TRACK_PITCH_HOP {
+                self.counter = 0;
+            }
+        }
+    }
+}
+
 // --------------------------------------------------------------- instruments
 
 #[derive(Clone, Copy, Default)]
@@ -1291,6 +1404,43 @@ mod tests {
         d.process(&mut l, &mut r);
         assert!(l.iter().all(|x| x.is_finite()));
         assert!(l.iter().zip(&dry).any(|(a, b)| (a - b).abs() > 0.01));
+    }
+
+    #[test]
+    fn track_pitch_transposes_up_and_down_without_changing_length() {
+        let sine = |freq: f32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (TAU * freq * i as f32 / SR as f32).sin() * 0.4)
+                .collect()
+        };
+        let freq_of = |out: &[f32]| -> f32 {
+            let tail = &out[6000..42000];
+            let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            crossings as f32 / (tail.len() as f32 / SR as f32)
+        };
+        let mut off = TrackPitch::new(0);
+        let mut l = sine(440.0, 48000);
+        let mut r = l.clone();
+        let dry = l.clone();
+        off.process(&mut l, &mut r);
+        assert_eq!(l, dry, "zero transpose must be bit-exact");
+
+        for (semi, want) in [
+            (2i32, 440.0 * 2.0f32.powf(2.0 / 12.0)),
+            (12, 880.0),
+            (-12, 220.0),
+        ] {
+            let mut tp = TrackPitch::new(semi);
+            let mut l = sine(440.0, 48000);
+            let mut r = l.clone();
+            tp.process(&mut l, &mut r);
+            assert!(l.iter().all(|x| x.is_finite()), "semi {semi} NaN");
+            let got = freq_of(&l);
+            assert!(
+                (got - want).abs() / want < 0.06,
+                "semi {semi}: got {got:.1} Hz, want {want:.1} Hz"
+            );
+        }
     }
 
     #[test]
