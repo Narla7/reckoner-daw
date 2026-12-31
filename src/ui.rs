@@ -285,10 +285,9 @@ impl DawApp {
             )
         };
         if state == ST_PLAYING || state == ST_RECORDING {
-            self.playhead = pos;
-            let tl_w = self.tl_size.get().0;
-            if tl_w > 0.0 {
-                self.view_start = follow_playhead_view(self.view_start, self.playhead, self.zoom, tl_w);
+            if !self.playhead_drag {
+                self.playhead = pos;
+                self.follow_playhead();
             }
         } else if state == ST_PAUSED && self.last_engine_state != ST_PAUSED {
             self.playhead = pos;
@@ -998,6 +997,11 @@ impl DawApp {
                 }
                 ("e", _) => self.export_audio_dialog(cx),
                 ("i", _) => self.import_audio_dialog(cx),
+                ("-", _) | ("_", _) => self.seek(0),
+                ("+", _) | ("=", _) => {
+                    let end = self.project.end_frame();
+                    self.seek(end);
+                }
                 _ => {}
             }
             return;
@@ -1054,12 +1058,31 @@ impl DawApp {
         }
     }
 
+    fn follow_playhead(&mut self) {
+        let tl_w = self.tl_size.get().0;
+        if tl_w > 0.0 {
+            self.view_start = follow_playhead_view(self.view_start, self.playhead, self.zoom, tl_w);
+        }
+    }
+
+    /// Move the playhead. Works stopped, paused, and while playing (playback
+    /// restarts from the new frame); recording must be stopped first. The view
+    /// scrolls to follow in both directions.
     fn seek(&mut self, frame: u64) {
-        if self.is_running() {
-            self.set_status("stop or pause before moving the playhead");
+        let state = self.engine_state();
+        if state == ST_RECORDING {
+            self.set_status("stop recording before moving the playhead");
             return;
         }
         self.playhead = frame;
+        if state == ST_PLAYING {
+            if let Some(audio) = self.audio.as_ref() {
+                self.push_active();
+                let plan = Arc::new(PlaybackPlan::from_project(&self.project, &self.takes));
+                audio.send(EngineCommand::Play { from: frame, plan });
+            }
+        }
+        self.follow_playhead();
     }
 
     fn zoom_by(&mut self, factor: f32) {
@@ -1474,7 +1497,7 @@ impl DawApp {
     }
 
     fn playhead_down(&mut self, ev: &MouseDownEvent) {
-        if self.is_running() {
+        if self.engine_state() == ST_RECORDING {
             return;
         }
         let origin = self.tl_origin.get();
@@ -1490,13 +1513,14 @@ impl DawApp {
         }
         let origin = self.tl_origin.get();
         let lx = (ev.position.x - origin.x).as_f32();
-        self.playhead = self.x_to_frame(lx.max(0.0));
+        self.seek(self.x_to_frame(lx.max(0.0)));
     }
 
     fn timeline_mouse_down(&mut self, ev: &MouseDownEvent) {
-        if self.is_running() {
+        if self.engine_state() == ST_RECORDING {
             return;
         }
+        let can_edit = self.can_edit();
         let origin = self.tl_origin.get();
         let lx = (ev.position.x - origin.x).as_f32();
         let ly = (ev.position.y - origin.y).as_f32();
@@ -1516,6 +1540,10 @@ impl DawApp {
             self.project.clip_at(tid, frame).cloned()
         });
         match hit {
+            Some(clip) if !can_edit => {
+                let _ = clip;
+                self.set_status("pause or stop before editing clips");
+            }
             Some(clip) => {
                 let (x0, x1) = (self.frame_to_x(clip.start), self.frame_to_x(clip.end()));
                 let mode = if lx - x0 <= HANDLE_W {
@@ -2693,7 +2721,7 @@ impl Render for DawApp {
             );
         }
         let ph_x = ((playhead as f64 / SR as f64) - view_start) as f32 * zoom;
-        let ph_visible = !running && ph_x >= -2.0 && ph_x <= tl_w + 2.0;
+        let ph_visible = state != ST_RECORDING && ph_x >= -2.0 && ph_x <= tl_w + 2.0;
         let ph_handle = div()
             .id("playhead_grab")
             .occlude()
@@ -3503,7 +3531,7 @@ impl Render for DawApp {
         } else {
             "s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · home/end · wheel scroll"
         };
-        let hint_ctrl = "ctrl+n new instrument · ctrl+shift+n new audio track · ctrl+i import audio · ctrl+c / ctrl+x / ctrl+v copy / cut / paste · ctrl+z undo · ctrl+shift+z redo · ctrl+s save · ctrl+e export";
+        let hint_ctrl = "ctrl+n instrument · ctrl+shift+n audio · ctrl+i import · ctrl+c/x/v copy/cut/paste · ctrl+z undo · ctrl+y redo · ctrl+s save · ctrl+e export · ctrl+- start · ctrl++ end";
 
         let keyboard = div()
             .h(px(KEYBOARD_H))
@@ -3840,24 +3868,22 @@ impl Render for DawApp {
     }
 }
 
-/// Keep the playhead visible while the transport runs. Before the playhead
-/// reaches 75% of the viewport the view stays put; after that the timeline
-/// scrolls continuously so the playhead stays at the 75% follow line. Starting
-/// play with the playhead left of the view brings it back near the left edge.
+/// Keep the playhead inside the visible follow band while moving in either
+/// direction. Forward: once the playhead passes 75% of the viewport the view
+/// scrolls to keep it pinned at 75%. Backward: once it passes 15% (and the
+/// view is scrolled past zero) the view scrolls back to pin it at 15%.
 fn follow_playhead_view(view_start: f64, playhead_frame: u64, zoom: f32, width: f32) -> f64 {
     if width <= 0.0 || zoom <= 0.0 {
         return view_start;
     }
     let ph_sec = playhead_frame as f64 / SR as f64;
     let ph_x = (ph_sec - view_start) * zoom as f64;
+    let left_margin = width as f64 * 0.15;
     let right_margin = width as f64 * 0.75;
-    if ph_x > right_margin || ph_x < 0.0 {
-        let anchor = if ph_x < 0.0 {
-            width as f64 * 0.12
-        } else {
-            right_margin
-        };
-        (ph_sec - anchor / zoom as f64).max(0.0)
+    if ph_x > right_margin {
+        (ph_sec - right_margin / zoom as f64).max(0.0)
+    } else if ph_x < left_margin && view_start > 0.0 {
+        (ph_sec - left_margin / zoom as f64).max(0.0)
     } else {
         view_start
     }
@@ -4017,17 +4043,22 @@ mod follow_tests {
     use super::*;
 
     #[test]
-    fn auto_scroll_follows_playhead_after_75_percent() {
-        // 600px at 100px/s shows 6s; the follow line is at 4.5s.
+    fn auto_scroll_follows_playhead_forward_and_backward() {
+        // 600px at 100px/s shows 6s; follow band is 0.9s..4.5s.
         assert_eq!(follow_playhead_view(0.0, 2 * SR as u64, 100.0, 600.0), 0.0);
         let v = follow_playhead_view(0.0, 5 * SR as u64, 100.0, 600.0);
         assert!((v - 0.5).abs() < 1e-9, "view_start {v}");
         // Pinned at 75%: advancing 0.1s moves the view 0.1s too.
         let v2 = follow_playhead_view(v, 51 * (SR as u64) / 10, 100.0, 600.0);
         assert!((v2 - 0.6).abs() < 1e-6, "view_start {v2}");
-        // Playhead left of the visible window jumps near the left edge.
-        let behind = follow_playhead_view(10.0, 2 * SR as u64, 100.0, 600.0);
-        assert!((behind - 1.28).abs() < 1e-9, "view_start {behind}");
+        // Stepping backward past the left follow line scrolls the view back.
+        let back = follow_playhead_view(5.0, 58 * (SR as u64) / 10, 100.0, 600.0);
+        assert!((back - 4.9).abs() < 1e-9, "view_start {back}");
+        let back2 = follow_playhead_view(back, 48 * (SR as u64) / 10, 100.0, 600.0);
+        assert!((back2 - 3.9).abs() < 1e-9, "view_start {back2}");
+        // Far behind the visible window still lands on the left follow line.
+        let behind = follow_playhead_view(20.0, 2 * SR as u64, 100.0, 600.0);
+        assert!((behind - 1.1).abs() < 1e-9, "view_start {behind}");
         // Never scroll before zero.
         let start = follow_playhead_view(5.0, 0, 100.0, 600.0);
         assert_eq!(start, 0.0);

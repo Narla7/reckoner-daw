@@ -36,11 +36,12 @@ backend, falls back to ALSA).
   under the pasted span on the active track (splitting overlapped clips around it),
   so pasting never has to be refused for a collision. Mouse wheel (or touchpad
   horizontal scroll) scrolls the timeline left/right; zoom buttons remain in the
-  toolbar. Clicking empty timeline space moves the playhead there; hovering the
-  white playhead line switches the cursor to left/right resize arrows, and it can
-  be dragged horizontally (the ruler also scrubs when clicked/dragged). Structural
-  edits are disabled while playing or recording; sliders and mute/gain still apply
-  live.
+  toolbar. Clicking empty timeline space or the ruler moves the playhead there;
+  hovering the white playhead line switches the cursor to left/right resize arrows,
+  and it can be dragged horizontally. Seeking (click, drag, arrows, Home/End,
+  Ctrl+-/Ctrl++) works while stopped, paused **and while playing** — playback
+  restarts from the new frame; stop recording before seeking. Structural clip edits
+  are disabled while playing or recording; sliders and mute/gain still apply live.
 - **Recording:** arm an audio track and Record captures the default input (48 kHz
   mono) from the playhead; arm an instrument track and Record captures mouse-piano
   notes. Existing tracks keep playing for overdubs. Recording overwrites the span
@@ -58,11 +59,11 @@ backend, falls back to ALSA).
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain
   `instrument/input/imported clip → distortion → vinyl → reverb → pan → gain`.
-  While playing or recording the timeline auto-scrolls: once the playhead reaches
-  75% of the visible width it stays pinned there while the view advances; starting
-  play with the playhead off to the left brings it back into view. Scrolling ahead
-  with the wheel still works; scrolling behind the playhead snaps back on the next
-  tick.
+  The timeline auto-follows the playhead in **both directions**: forward, once it
+  passes 75% of the visible width the view scrolls to keep it pinned there;
+  backward (seeking, arrows, Ctrl+-, dragging), once it passes 15% of the width the
+  view scrolls left to keep it pinned there. Scrolling ahead with the wheel still
+  works; scrolling behind the playhead snaps back on the next tick.
   All three are custom DSP with bypass, drawn as compact plugin cards in the inspector:
   - **distortion**: jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
@@ -101,7 +102,9 @@ backend, falls back to ALSA).
 | `S` | Split selected clip at the playhead (piano mode) |
 | `Shift+S` | Split in either mode — this is the split shortcut while smart keys are active, since plain `S` is the second scale note |
 | `Delete` / `Backspace` | Delete selected clip |
-| `←` / `→` | Seek timeline back / forward 1 second (`Shift` = 4 seconds) |
+| `←` / `→` | Seek timeline back / forward 1 second (`Shift` = 4 seconds); works while playing too |
+| `Ctrl+-` | Jump the playhead to the very beginning of the timeline |
+| `Ctrl++` (also `Ctrl+=`) | Jump the playhead to the end of the last clip |
 | `↑` / `↓` | Select previous / next track |
 | `Home` / `End` | Seek to start / end of arrangement |
 | `Space` | Play / pause |
