@@ -44,7 +44,7 @@ const MIN_CLIP_FRAMES: u64 = (SR as u64) / 20; // 50 ms
 const PEAK_BUCKET: usize = 512;
 const WHITE_W: f32 = 62.0; // regular piano: 14 white keys = 868px
 const KEY_H: f32 = 96.0;
-const KEYBOARD_H: f32 = 176.0;
+const KEYBOARD_H: f32 = 140.0;
 const FONT: &str = "JetBrains Mono";
 
 /// Physical keys (and their shifted punctuation variants) for smart keys:
@@ -4170,13 +4170,6 @@ impl Render for DawApp {
             ),
             None => "no track".to_string(),
         };
-        let hint_plain = if keyboard_mode == KeyboardMode::Smart {
-            "a s d f g h j k l ; ' \\  z x c v b n m , . / play scale · shift+s split · space play · r rec · del delete · arrows seek · m mute · = - zoom · wheel scroll"
-        } else {
-            "s split · space play · r rec · del delete · left/right seek · up/down track · m mute · = - zoom · home/end · wheel scroll"
-        };
-        let hint_ctrl = "ctrl+n instrument · ctrl+shift+n audio · ctrl+i import · ctrl+c/x/v copy/cut/paste · ctrl+z undo · ctrl+y redo · ctrl+s save · ctrl+e export · ctrl+- start · ctrl++ end";
-
         let keyboard = div()
             .h(px(KEYBOARD_H))
             .px(px(12.0))
@@ -4282,26 +4275,6 @@ impl Render for DawApp {
             )
             .child(
                 div()
-                    .h(px(12.0))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .text_size(px(9.0))
-                    .text_color(rgb(MUTED))
-                    .child(hint_plain),
-            )
-            .child(
-                div()
-                    .h(px(12.0))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .text_size(px(9.0))
-                    .text_color(rgb(MUTED))
-                    .child(hint_ctrl),
-            )
-            .child(
-                div()
                     .relative()
                     .w(px(kb_width))
                     .h(px(KEY_H))
@@ -4323,7 +4296,7 @@ impl Render for DawApp {
             .text_size(px(9.5))
             .text_color(rgb(MUTED))
             .child(if self.status.is_empty() {
-                "keyboard + mouse ready · shortcuts above the keys".to_string()
+                "keyboard + mouse ready".to_string()
             } else {
                 self.status.clone()
             })

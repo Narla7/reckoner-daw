@@ -132,7 +132,7 @@ backend, falls back to ALSA).
 | `Ctrl+E` | Export WAV |
 | `Ctrl+I` | Import audio file(s) as new track(s) |
 
-The same hints are printed directly above the on-screen keys. Shortcut key-repeat is
+Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
 
 ## Limits (v1 demo)
