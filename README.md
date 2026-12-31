@@ -1,6 +1,6 @@
 # Reckoner DAW
 
-Reckoner is a demo DAW built in Rust with GPUI. Mouse + keyboard friendly.
+Reckoner is a DAW built in Rust with GPUI. Mouse + keyboard friendly.
 
 ## Screenshots
 
@@ -219,7 +219,7 @@ backend, falls back to ALSA).
 Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
 
-## Limits (v1 demo)
+## Limits
 
 - Editing handles only shorten clips (no un-trim); single-clip selection/clipboard.
 - Browser-free, but no VST/plugin hosting, automation, tempo/grid/metronome, loops,
