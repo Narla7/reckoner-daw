@@ -57,15 +57,20 @@ backend, falls back to ALSA).
   Example: G major smart keys start G A B C D E F#; C minor starts C D Eb F G Ab Bb.
   Scale notes are spelled correctly, and the mode/key/scale persist with the project.
 - **Effects:** fixed per-track chain
-  `instrument/input/imported clip → distortion → vinyl crackle → reverb → pan → gain`.
+  `instrument/input/imported clip → distortion → vinyl → reverb → pan → gain`.
+  While playing or recording the timeline auto-scrolls: once the playhead reaches
+  75% of the visible width it stays pinned there while the view advances; starting
+  play with the playhead off to the left brings it back into view. Scrolling ahead
+  with the wheel still works; scrolling behind the playhead snaps back on the next
+  tick.
   All three are custom DSP with bypass, drawn as compact plugin cards in the inspector:
-  - **bl driver** (distortion): jagged sine display with a `Drive` pill; drag the
+  - **distortion**: jagged sine display with a `Drive` pill; drag the
     display up/down to increase/decrease drive. Bottom fields `Tone` (Hz), `Volume`
     and `Mix` adjust by dragging up/down too. The pill switch bypasses the effect.
   - **reverb**: concentric ripple display with an `Amount` pill; drag up to
     increase reverb (mix) and down to decrease it (0–100%). Bottom fields `Decay`
     (seconds) and `Damping` (%) also drag vertically. The pill switch bypasses it.
-  - **vinyl crackle**: a generated vinyl-surface layer (filtered hiss plus random dust
+  - **vinyl**: a generated vinyl-surface layer (filtered hiss plus random dust
     clicks and pops) added to the track. Drag the record display / `Crackle` pill up
     for more pops and weight, down for less; bottom `Hiss` and `Tone` fields also drag
     vertically. Useful on imported audio tracks or any instrument; bypassed by default.
@@ -133,5 +138,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 19 headless tests: edits, smart-key scales/spelling, vinyl crackle, audio import decoding/resampling, track duplicate/pan, DSP, engine, export, storage
+cd ~/Projects/daw && cargo test --release    # 20 headless tests: edits, smart-key scales/spelling, auto-scroll follow, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, engine, export, storage
 ```

@@ -278,6 +278,10 @@ impl DawApp {
         };
         if state == ST_PLAYING || state == ST_RECORDING {
             self.playhead = pos;
+            let tl_w = self.tl_size.get().0;
+            if tl_w > 0.0 {
+                self.view_start = follow_playhead_view(self.view_start, self.playhead, self.zoom, tl_w);
+            }
         } else if state == ST_PAUSED && self.last_engine_state != ST_PAUSED {
             self.playhead = pos;
         } else if state == ST_STOPPED && self.last_engine_state != ST_STOPPED {
@@ -1330,7 +1334,7 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
-        self.set_status("bl driver reset to defaults · on");
+        self.set_status("distortion reset to defaults · on");
     }
 
     fn reset_reverb(&mut self, id: TrackId) {
@@ -1356,7 +1360,7 @@ impl DawApp {
         }
         self.push_spec(id, active);
         self.save();
-        self.set_status("vinyl crackle reset to defaults · on");
+        self.set_status("vinyl reset to defaults · on");
     }
 
     // ------------------------------------------------------ timeline geometry
@@ -2830,7 +2834,7 @@ impl Render for DawApp {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if d_on { FG } else { MUTED }))
-                        .child("bl driver"),
+                        .child("distortion"),
                 )
                 .child(div().flex_1())
                 .child(button(
@@ -3106,7 +3110,7 @@ impl Render for DawApp {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if v_on { FG } else { MUTED }))
-                        .child("vinyl crackle"),
+                        .child("vinyl"),
                 )
                 .child(div().flex_1())
                 .child(button(
@@ -3689,6 +3693,29 @@ impl Render for DawApp {
     }
 }
 
+/// Keep the playhead visible while the transport runs. Before the playhead
+/// reaches 75% of the viewport the view stays put; after that the timeline
+/// scrolls continuously so the playhead stays at the 75% follow line. Starting
+/// play with the playhead left of the view brings it back near the left edge.
+fn follow_playhead_view(view_start: f64, playhead_frame: u64, zoom: f32, width: f32) -> f64 {
+    if width <= 0.0 || zoom <= 0.0 {
+        return view_start;
+    }
+    let ph_sec = playhead_frame as f64 / SR as f64;
+    let ph_x = (ph_sec - view_start) * zoom as f64;
+    let right_margin = width as f64 * 0.75;
+    if ph_x > right_margin || ph_x < 0.0 {
+        let anchor = if ph_x < 0.0 {
+            width as f64 * 0.12
+        } else {
+            right_margin
+        };
+        (ph_sec - anchor / zoom as f64).max(0.0)
+    } else {
+        view_start
+    }
+}
+
 fn octave_from(midi: i32) -> String {
     // C3 = MIDI 48 (Yamaha convention)
     let oct = midi / 12 - 1;
@@ -3836,4 +3863,26 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
         paint_quad_solid(window, phx - 3.0, oy, 7.0, 4.0, color, 1.0, color, 0.0);
     }
     let _ = f_from_x;
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+
+    #[test]
+    fn auto_scroll_follows_playhead_after_75_percent() {
+        // 600px at 100px/s shows 6s; the follow line is at 4.5s.
+        assert_eq!(follow_playhead_view(0.0, 2 * SR as u64, 100.0, 600.0), 0.0);
+        let v = follow_playhead_view(0.0, 5 * SR as u64, 100.0, 600.0);
+        assert!((v - 0.5).abs() < 1e-9, "view_start {v}");
+        // Pinned at 75%: advancing 0.1s moves the view 0.1s too.
+        let v2 = follow_playhead_view(v, 51 * (SR as u64) / 10, 100.0, 600.0);
+        assert!((v2 - 0.6).abs() < 1e-6, "view_start {v2}");
+        // Playhead left of the visible window jumps near the left edge.
+        let behind = follow_playhead_view(10.0, 2 * SR as u64, 100.0, 600.0);
+        assert!((behind - 1.28).abs() < 1e-9, "view_start {behind}");
+        // Never scroll before zero.
+        let start = follow_playhead_view(5.0, 0, 100.0, 600.0);
+        assert_eq!(start, 0.0);
+    }
 }
