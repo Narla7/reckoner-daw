@@ -1,7 +1,7 @@
 use crate::model::{ROOT_NAMES, SR};
 use std::f32::consts::TAU;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
@@ -90,6 +90,46 @@ fn resample_linear(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         let a = input.get(idx).copied().unwrap_or(0.0);
         let b = input.get(idx + 1).copied().unwrap_or(a);
         out.push(a + (b - a) * frac);
+    }
+    out
+}
+
+/// File extensions the importer accepts (Symphonia handles the decoding).
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aiff", "aif",
+];
+
+pub fn is_audio_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+            .unwrap_or(false)
+}
+
+/// Resolve paths dropped from a file manager (or selected in the browser) into
+/// audio files. Directories contribute their direct audio children.
+pub fn collect_audio_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                let mut files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| is_audio_path(p))
+                    .collect();
+                files.sort();
+                for f in files {
+                    if !out.contains(&f) {
+                        out.push(f);
+                    }
+                }
+            }
+        } else if is_audio_path(path) && !out.contains(path) {
+            out.push(path.clone());
+        }
     }
     out
 }
@@ -450,6 +490,27 @@ mod tests {
         // C major chord and Gb minor chord written as actual WAV files and decoded.
         check("c-major", &[261.63, 329.63, 392.00], "C major");
         check("gb-minor", &[369.99, 440.00, 554.37], "Gb minor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_items_resolve_audio_files_and_skip_other_files() {
+        let dir = std::env::temp_dir().join(format!("daw-drop-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let wav = dir.join("a.wav");
+        let mp3 = dir.join("folder/b.MP3");
+        let txt = dir.join("folder/notes.txt");
+        std::fs::write(&wav, b"x").unwrap();
+        std::fs::write(&mp3, b"x").unwrap();
+        std::fs::write(&txt, b"x").unwrap();
+        let found = collect_audio_paths(&[
+            wav.clone(),
+            txt.clone(),
+            dir.join("folder"),
+            dir.join("missing.wav"),
+        ]);
+        assert_eq!(found, vec![wav, mp3]);
+        assert!(collect_audio_paths(&[txt]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

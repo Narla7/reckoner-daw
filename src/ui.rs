@@ -11,14 +11,14 @@ use crate::model::{
 };
 use crate::storage;
 use gpui::{
-    BorderStyle, Bounds, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, point,
-    prelude::*, px, rgb, size,
+    BorderStyle, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, FontWeight,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Window, canvas,
+    div, point, prelude::*, px, rgb, size,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -199,6 +199,13 @@ struct Notice {
     detail: String,
 }
 
+#[derive(Clone)]
+struct ImportEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum MidiDragKind {
     Move,
@@ -278,6 +285,9 @@ pub struct DawApp {
     notice: Option<Notice>,
     import_open: bool,
     import_detect: bool,
+    import_dir: PathBuf,
+    import_entries: Vec<ImportEntry>,
+    import_selected: Vec<PathBuf>,
     midi: Option<MidiEditor>,
     midi_origin: Rc<Cell<Point<Pixels>>>,
     tl_origin: Rc<Cell<Point<Pixels>>>,
@@ -296,6 +306,14 @@ impl DawApp {
         let takes = storage::load_takes(&project);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let import_dir = if home.join("Music").is_dir() {
+            home.join("Music")
+        } else {
+            home
+        };
         let mut app = Self {
             project,
             takes,
@@ -319,6 +337,9 @@ impl DawApp {
             notice: None,
             import_open: false,
             import_detect: true,
+            import_dir,
+            import_entries: Vec::new(),
+            import_selected: Vec::new(),
             midi: None,
             midi_origin: Rc::new(Cell::new(Point::default())),
             tl_origin: Rc::new(Cell::new(Point::default())),
@@ -1022,68 +1043,168 @@ impl DawApp {
         self.status = "midi note deleted".to_string();
     }
 
-    /// Show import options first: a persisted detect-scale toggle and a
-    /// "choose files" action.
+    fn import_default_dir() -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        if home.join("Music").is_dir() {
+            home.join("Music")
+        } else {
+            home
+        }
+    }
+
+    fn import_refresh_dir(&mut self) {
+        let dir = self.import_dir.clone();
+        let mut entries = Vec::new();
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                    else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        entries.push(ImportEntry {
+                            path,
+                            name,
+                            is_dir: true,
+                        });
+                    } else if import::is_audio_path(&path) {
+                        entries.push(ImportEntry {
+                            path,
+                            name,
+                            is_dir: false,
+                        });
+                    }
+                }
+                entries.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+            }
+            Err(e) => {
+                self.set_status(format!("cannot read {}: {e}", dir.display()));
+            }
+        }
+        self.import_entries = entries;
+        self.import_selected.clear();
+    }
+
+    /// Open the built-in file browser (no desktop portal needed), with the
+    /// detect-scale toggle and multi-select import.
     fn open_import_options(&mut self) {
         if !self.can_edit() {
             self.set_status("stop the transport before importing");
             return;
         }
+        if !self.import_dir.is_dir() {
+            self.import_dir = Self::import_default_dir();
+        }
         self.import_open = true;
-        self.set_status("import · choose detect scale, then pick file(s)");
+        self.import_refresh_dir();
+        self.set_status("import · pick audio files below, or drop audio files onto the window");
     }
 
-    fn confirm_import(&mut self, cx: &mut Context<Self>) {
+    fn close_import(&mut self) {
+        self.import_open = false;
+        self.import_selected.clear();
+        self.set_status("import cancelled");
+    }
+
+    fn import_browse_to(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            self.set_status(format!("not a folder: {}", dir.display()));
+            return;
+        }
+        self.import_dir = dir;
+        self.import_refresh_dir();
+    }
+
+    fn import_browse_up(&mut self) {
+        if let Some(parent) = self.import_dir.parent() {
+            let parent = parent.to_path_buf();
+            self.import_browse_to(parent);
+        }
+    }
+
+    fn import_toggle(&mut self, path: PathBuf) {
+        if let Some(i) = self.import_selected.iter().position(|p| *p == path) {
+            self.import_selected.remove(i);
+        } else {
+            self.import_selected.push(path);
+        }
+    }
+
+    fn confirm_import(&mut self) {
         if !self.can_edit() {
             self.import_open = false;
             self.set_status("stop the transport before importing");
             return;
         }
+        let paths = self.import_selected.clone();
+        if paths.is_empty() {
+            self.set_status("select at least one audio file to import");
+            return;
+        }
         self.import_open = false;
-        self.import_audio_dialog(cx);
+        self.import_selected.clear();
+        self.import_paths(&paths);
     }
 
-    /// Open the desktop file picker, then import each chosen audio file as a
-    /// fresh audio track with its clip starting at 0.
-    fn import_audio_dialog(&mut self, cx: &mut Context<Self>) {
+    fn import_paths(&mut self, paths: &[PathBuf]) {
         if !self.can_edit() {
             self.set_status("stop the transport before importing");
             return;
         }
-        let detect = self.import_detect;
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("import audio".into()),
-        });
-        self.set_status("choose audio file(s) to import…");
-        cx.spawn(async move |this, cx| {
-            let result = receiver.await;
-            let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(Ok(Some(paths))) => {
-                        let mut detections = Vec::new();
-                        for path in paths {
-                            if let Some(line) = app.import_file(&path, detect) {
-                                detections.push(line);
-                            }
-                        }
-                        if !detections.is_empty() {
-                            app.notice = Some(Notice {
-                                title: "detected scale".into(),
-                                detail: detections.join("\n"),
-                            });
-                        }
-                    }
-                    Ok(Ok(None)) => app.set_status("import cancelled"),
-                    Ok(Err(e)) => app.set_status(format!("file picker failed: {e}")),
-                    Err(_) => app.set_status("import cancelled"),
-                }
-                cx.notify();
+        if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+            if parent.is_dir() {
+                self.import_dir = parent.to_path_buf();
+            }
+        }
+        let before = self.project.tracks.len();
+        let mut detections = Vec::new();
+        for path in paths {
+            if let Some(line) = self.import_file(path, self.import_detect) {
+                detections.push(line);
+            }
+        }
+        let imported = self.project.tracks.len().saturating_sub(before);
+        if imported > 1 {
+            self.set_status(format!("imported {imported} audio files · new audio tracks"));
+        }
+        if !detections.is_empty() {
+            self.notice = Some(Notice {
+                title: "detected scale".into(),
+                detail: detections.join("\n"),
             });
-        })
-        .detach();
+        }
+    }
+
+    /// Files dropped from Dolphin (or any file manager) become new audio tracks.
+    fn handle_file_drop(&mut self, paths: &ExternalPaths) {
+        if !self.can_edit() {
+            self.set_status("stop the transport before importing");
+            return;
+        }
+        let files = import::collect_audio_paths(paths.paths());
+        if files.is_empty() {
+            self.set_status("dropped items contain no supported audio files");
+            return;
+        }
+        if self.import_open {
+            self.import_open = false;
+            self.import_selected.clear();
+        }
+        self.import_paths(&files);
     }
 
     fn import_file(&mut self, path: &Path, detect_scale: bool) -> Option<String> {
@@ -1514,13 +1635,16 @@ impl DawApp {
             return;
         }
 
-        // Import options modal: Esc cancels, Enter opens the file picker.
+        // Import browser modal: Esc cancels, Enter imports the selection,
+        // Backspace goes up a folder. DAW shortcuts pause while it is open.
         if self.import_open {
-            if !mods.control && key == "escape" {
-                self.import_open = false;
-                self.set_status("import cancelled");
-            } else if !mods.control && key == "enter" {
-                self.confirm_import(cx);
+            if !mods.control {
+                match key {
+                    "escape" => self.close_import(),
+                    "enter" => self.confirm_import(),
+                    "backspace" => self.import_browse_up(),
+                    _ => {}
+                }
             }
             return;
         }
@@ -2452,6 +2576,19 @@ fn fmt_time(frames: u64) -> String {
     let mins = (secs / 60.0) as u64;
     let s = secs - mins as f64 * 60.0;
     format!("{mins:02}:{s:04.1}")
+}
+
+fn nice_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
 }
 
 // --------------------------------------------------------------- UI helpers
@@ -5161,6 +5298,135 @@ impl Render for DawApp {
         });
         let import_overlay: Option<gpui::AnyElement> = if self.import_open {
             let detect = self.import_detect;
+            let cur_dir = self.import_dir.clone();
+            let entries = self.import_entries.clone();
+            let selected = self.import_selected.clone();
+            let selected_count = selected.len();
+            let imp_w = (vp_w - 48.0).clamp(360.0, 640.0);
+            let imp_h = (vp_h - 96.0).clamp(340.0, 540.0);
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let mut loc_btns: Vec<gpui::AnyElement> = Vec::new();
+            for (li, (label, path)) in [
+                ("home", home.clone()),
+                ("music", home.join("Music")),
+                ("downloads", home.join("Downloads")),
+                ("/", PathBuf::from("/")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !path.is_dir() {
+                    continue;
+                }
+                loc_btns.push(
+                    button(
+                        ("imp_loc", li),
+                        label,
+                        cur_dir == path,
+                        true,
+                        cx,
+                        move |app, _cx| app.import_browse_to(path.clone()),
+                    )
+                    .into_any_element(),
+                );
+            }
+            let has_parent = cur_dir.parent().is_some();
+            let mut rows: Vec<gpui::AnyElement> = Vec::new();
+            for (idx, ent) in entries.iter().enumerate() {
+                let path = ent.path.clone();
+                let is_dir = ent.is_dir;
+                let is_sel = selected.iter().any(|p| *p == ent.path);
+                let marker = if is_dir {
+                    "dir"
+                } else if is_sel {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let row = div()
+                    .id(("imp_row", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .min_h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(rgb(if is_sel { HOVER() } else { PLUGIN_BG() }))
+                    .hover(|s| s.bg(rgb(HOVER())))
+                    .text_size(px(10.5))
+                    .text_color(rgb(if is_dir {
+                        ACCENT()
+                    } else if is_sel {
+                        FG()
+                    } else {
+                        MUTED()
+                    }))
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .flex_none()
+                            .text_color(rgb(if is_dir { ACCENT() } else { MUTED() }))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(ent.name.clone()),
+                    )
+                    .child(if is_dir {
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(MUTED()))
+                            .child("open")
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                        if is_dir {
+                            this.import_browse_to(path.clone());
+                        } else {
+                            this.import_toggle(path.clone());
+                        }
+                        cx.notify();
+                    }));
+                rows.push(row.into_any_element());
+            }
+            if rows.is_empty() {
+                rows.push(
+                    div()
+                        .p(px(10.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(MUTED()))
+                        .child("no folders or audio files here")
+                        .into_any_element(),
+                );
+            }
+            let list = div()
+                .id("import_list")
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .w_full()
+                        .children(rows),
+                );
+            let path_txt = nice_path(&cur_dir);
             Some(
                 div()
                     .id("import_backdrop")
@@ -5176,10 +5442,11 @@ impl Render for DawApp {
                     .child(
                         div()
                             .occlude()
-                            .w(px(430.0))
+                            .w(px(imp_w))
+                            .h(px(imp_h))
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(7.0))
                             .p(px(14.0))
                             .rounded(px(10.0))
                             .bg(rgb(PLUGIN_BG()))
@@ -5187,26 +5454,74 @@ impl Render for DawApp {
                             .border_color(rgb(ACCENT()))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ACCENT()))
-                                    .child("import audio"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(FG()))
-                                    .child("Choose WAV, MP3, FLAC, OGG or other supported audio files. Each file becomes a new audio track at 0:00."),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(ACCENT()))
+                                            .child("import audio"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(rgb(MUTED()))
+                                            .child("click files to select · drag audio from Dolphin onto the window"),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .gap(px(5.0))
+                                    .w_full()
+                                    .child(button(
+                                        ("imp_up", 0),
+                                        "up",
+                                        false,
+                                        has_parent,
+                                        cx,
+                                        |app, _cx| app.import_browse_up(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(FG()))
+                                            .child(path_txt),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .w_full()
+                                    .children(loc_btns),
+                            )
+                            .child(list)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
                                     .gap(px(8.0))
+                                    .w_full()
                                     .child(button(
                                         ("imp_det", 0),
-                                        if detect { "detect scale: on" } else { "detect scale: off" },
+                                        if detect {
+                                            "detect scale: on"
+                                        } else {
+                                            "detect scale: off"
+                                        },
                                         detect,
                                         true,
                                         cx,
@@ -5216,16 +5531,21 @@ impl Render for DawApp {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(9.0))
+                                            .flex_1()
+                                            .text_size(px(8.5))
                                             .text_color(rgb(MUTED()))
-                                            .child("autodetect major / minor key from WAV"),
+                                            .child("WAV only · major/minor · never pentatonic"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(if selected_count > 0 {
+                                                ACCENT()
+                                            } else {
+                                                MUTED()
+                                            }))
+                                            .child(format!("{selected_count} selected")),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .text_color(rgb(MUTED()))
-                                    .child("Scale detection runs on WAV files only, reports major or minor keys, and never guesses pentatonic scales."),
                             )
                             .child(
                                 div()
@@ -5239,18 +5559,19 @@ impl Render for DawApp {
                                         false,
                                         true,
                                         cx,
-                                        |app, _cx| {
-                                            app.import_open = false;
-                                            app.set_status("import cancelled");
-                                        },
+                                        |app, _cx| app.close_import(),
                                     ))
                                     .child(button(
-                                        ("imp_pick", 0),
-                                        "choose files",
-                                        true,
-                                        true,
+                                        ("imp_import", 0),
+                                        if selected_count > 0 {
+                                            format!("import {selected_count}")
+                                        } else {
+                                            "import".to_string()
+                                        },
+                                        selected_count > 0,
+                                        selected_count > 0,
                                         cx,
-                                        |app, cx| app.confirm_import(cx),
+                                        |app, _cx| app.confirm_import(),
                                     )),
                             ),
                     )
@@ -5474,6 +5795,12 @@ impl Render for DawApp {
             .id("daw-root")
             .relative()
             .track_focus(&self.focus_handle)
+            .on_drop::<ExternalPaths>(cx.listener(
+                |this, paths: &ExternalPaths, _window, cx| {
+                    this.handle_file_drop(paths);
+                    cx.notify();
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseDownEvent, window, cx| {

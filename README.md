@@ -30,12 +30,20 @@ backend, falls back to ALSA).
   applied before its effect chain. Tracks show a `double-tracked · 14 ms · +8 ct`
   line with a `clear` button to remove the delay/detune. Playback, preview and WAV
   export all include the double-tracking delay and detune.
-- **Import:** the `import` toolbar button (or `Ctrl+I`) opens an import options
-  modal first. Chosen files (wav, mp3, flac, ogg/vorbis, and the other codecs
-  supported by Symphonia) are decoded, downmixed to mono, resampled to 48 kHz, and
-  each becomes a new audio track with its clip placed at 0. Names come from the
-  file stem. Multiple files can be selected.
-  - **Detect scale on import:** the modal has a `detect scale: on/off` toggle
+- **Import:** the `import` toolbar button (or `Ctrl+I`) opens a built-in audio
+  file browser — it does not depend on xdg-desktop-portal or an external file
+  dialog, so it works under Hyprland/KDE/Dolphin setups where the portal picker
+  fails. It starts in `~/Music` (or home) and has `home`, `music`, `downloads`, `/`
+  shortcuts, an `up` button (or `Backspace`) and clickable folders. Supported audio
+  files (WAV/WAVE, MP3, FLAC, OGG/OGA, OPUS, M4A, AAC, WMA, AIFF/AIF) are listed;
+  click files to toggle `[x]`, then `import N` or `Enter`. `Esc`/`cancel` closes.
+  Chosen files are decoded, downmixed to mono, resampled to 48 kHz, and each
+  becomes a new audio track with its clip at 0. Names come from the file stem.
+  - **Drag and drop:** drag audio files (or a folder containing audio files) from
+    Dolphin onto the DAW window. Supported audio is collected and imported exactly
+    like the browser; other files are ignored with a status message. Stop the
+    transport before dropping.
+  - **Detect scale on import:** the browser has a `detect scale: on/off` toggle
     (remembered while the app is open, on by default). When enabled, every **WAV**
     file is analysed and a modal reports its key after import, e.g. `C major` or
     `Gb minor` (root names use flats like the project key controls). Detection only
@@ -167,7 +175,8 @@ backend, falls back to ALSA).
 | `Ctrl+Shift+Z` / `Ctrl+Y` | Redo |
 | `Ctrl+S` | Save project now |
 | `Ctrl+E` | Export WAV |
-| `Ctrl+I` | Open import options (detect scale toggle + file picker) |
+| `Ctrl+I` | Open the import file browser |
+| `Enter` / `Esc` / `Backspace` | In the import browser: import selection / cancel / go up a folder |
 
 Shortcut key-repeat is
 ignored; press again rather than holding. Arrow seeking is disabled while playing.
@@ -201,5 +210,5 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 31 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track DSP, WAV major/minor scale detection, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export with new FX, engine, storage
+cd ~/Projects/daw && cargo test --release    # 32 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, EQ/fuzz/modulation/reverb-mode/double-track DSP, WAV major/minor scale detection, dropped-file filtering, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export with new FX, engine, storage
 ```
