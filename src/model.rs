@@ -113,6 +113,56 @@ impl KeyboardMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeKind {
+    #[default]
+    Gruvbox,
+    GruvboxMono,
+    Catppuccin,
+    Everforest,
+    Nord,
+}
+
+impl ThemeKind {
+    pub const ALL: [ThemeKind; 5] = [
+        Self::Gruvbox,
+        Self::GruvboxMono,
+        Self::Catppuccin,
+        Self::Everforest,
+        Self::Nord,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Gruvbox => 0,
+            Self::GruvboxMono => 1,
+            Self::Catppuccin => 2,
+            Self::Everforest => 3,
+            Self::Nord => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gruvbox => "gruvbox",
+            Self::GruvboxMono => "gruvbox mono",
+            Self::Catppuccin => "catppuccin",
+            Self::Everforest => "everforest",
+            Self::Nord => "nord",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Gruvbox => "gruvbox",
+            Self::GruvboxMono => "mono",
+            Self::Catppuccin => "catppuccin",
+            Self::Everforest => "everforest",
+            Self::Nord => "nord",
+        }
+    }
+}
+
 /// Flat-preferring chromatic root names: C Db D Eb E F Gb G Ab A Bb B.
 pub const ROOT_NAMES: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
 const ROOT_LETTERS: [usize; 12] = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
@@ -356,6 +406,8 @@ pub struct Project {
     pub scale: ScaleKind,
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
+    #[serde(default)]
+    pub theme: ThemeKind,
 }
 
 impl Default for Project {
@@ -370,6 +422,7 @@ impl Default for Project {
             scale_root: 0,
             scale: ScaleKind::Major,
             keyboard_mode: KeyboardMode::Piano,
+            theme: ThemeKind::Gruvbox,
         };
         let audio = p.add_track(TrackKind::Audio);
         let keys = p.add_track(TrackKind::Instrument(InstrumentKind::Keys));
@@ -870,6 +923,17 @@ mod tests {
         assert_eq!(all_names[12..].join(" "), "A B C D E F G A B C");
         let g = smart_key_pitches(48, 7, ScaleKind::Major, 22);
         assert_eq!(&g[12..], &[76, 78, 79, 81, 83, 84, 86, 88, 90, 91]); // E F# G A B C D E F# G
+    }
+
+    #[test]
+    fn theme_choice_survives_json_roundtrip() {
+        for theme in ThemeKind::ALL {
+            let mut p = Project::default();
+            p.theme = theme;
+            let json = serde_json::to_string(&p).unwrap();
+            let back: Project = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.theme, theme);
+        }
     }
 
     #[test]

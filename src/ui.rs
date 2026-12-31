@@ -6,7 +6,7 @@ use crate::export;
 use crate::import;
 use crate::model::{
     Clip, ClipId, ClipKind, EQ_LABELS, InstrumentKind, KeyboardMode, Note, Project, ROOT_NAMES,
-    SR, ScaleKind, Track, TrackId, TrackKind, smart_key_labels, smart_key_pitches,
+    SR, ScaleKind, ThemeKind, Track, TrackId, TrackKind, smart_key_labels, smart_key_pitches,
 };
 use crate::storage;
 use gpui::{
@@ -20,20 +20,128 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-// Palette shared with quickshell/Gruvbox.qml (+ the shell's existing error red).
-const BG: u32 = 0x282828;
-const ROW: u32 = 0x1d2021;
-const HOVER: u32 = 0x3c3836;
-const BORDER: u32 = 0x504945;
-const FG: u32 = 0xebdbb2;
-const MUTED: u32 = 0xa89984;
-const ACCENT: u32 = 0x78824b;
-const RED: u32 = 0xf7768e;
-const PLUGIN_BG: u32 = 0x161819;
-const PLUGIN_DIM: u32 = 0x3a3d3f;
+// Themes. The default palette is shared with quickshell/Gruvbox.qml (+ the
+// shell's existing error red); the active theme is a global switched by the
+// project's ThemeKind so small paint helpers can read colors directly.
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    row: u32,
+    hover: u32,
+    border: u32,
+    fg: u32,
+    muted: u32,
+    accent: u32,
+    red: u32,
+    plugin_bg: u32,
+    plugin_dim: u32,
+}
+
+const PALETTES: [Palette; 5] = [
+    // gruvbox (Reckoner default)
+    Palette {
+        bg: 0x282828,
+        row: 0x1d2021,
+        hover: 0x3c3836,
+        border: 0x504945,
+        fg: 0xebdbb2,
+        muted: 0xa89984,
+        accent: 0x78824b,
+        red: 0xf7768e,
+        plugin_bg: 0x161819,
+        plugin_dim: 0x3a3d3f,
+    },
+    // gruvbox mono (cream/charcoal, no green accent)
+    Palette {
+        bg: 0x282828,
+        row: 0x1d2021,
+        hover: 0x3c3836,
+        border: 0x504945,
+        fg: 0xebdbb2,
+        muted: 0xa89984,
+        accent: 0xd5c4a1,
+        red: 0xfb4934,
+        plugin_bg: 0x191919,
+        plugin_dim: 0x3c3c3c,
+    },
+    // catppuccin mocha
+    Palette {
+        bg: 0x1e1e2e,
+        row: 0x181825,
+        hover: 0x313244,
+        border: 0x45475a,
+        fg: 0xcdd6f4,
+        muted: 0xa6adc8,
+        accent: 0xcba6f7,
+        red: 0xf38ba8,
+        plugin_bg: 0x11111b,
+        plugin_dim: 0x313244,
+    },
+    // everforest dark
+    Palette {
+        bg: 0x2d353b,
+        row: 0x232a2e,
+        hover: 0x3d484d,
+        border: 0x475258,
+        fg: 0xd3c6aa,
+        muted: 0x859289,
+        accent: 0xa7c080,
+        red: 0xe67e80,
+        plugin_bg: 0x1e2326,
+        plugin_dim: 0x3d484d,
+    },
+    // nord
+    Palette {
+        bg: 0x2e3440,
+        row: 0x242933,
+        hover: 0x3b4252,
+        border: 0x4c566a,
+        fg: 0xeceff4,
+        muted: 0x8f9bb3,
+        accent: 0x88c0d0,
+        red: 0xbf616a,
+        plugin_bg: 0x1f232b,
+        plugin_dim: 0x3b4252,
+    },
+];
+
+static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(0);
+
+fn theme_index(theme: ThemeKind) -> usize {
+    theme.index().min(PALETTES.len() - 1)
+}
+
+fn set_active_theme(theme: ThemeKind) {
+    ACTIVE_THEME.store(theme_index(theme), Ordering::Relaxed);
+}
+
+fn palette() -> Palette {
+    PALETTES[ACTIVE_THEME.load(Ordering::Relaxed) % PALETTES.len()]
+}
+
+#[allow(non_snake_case)]
+fn BG() -> u32 { palette().bg }
+#[allow(non_snake_case)]
+fn ROW() -> u32 { palette().row }
+#[allow(non_snake_case)]
+fn HOVER() -> u32 { palette().hover }
+#[allow(non_snake_case)]
+fn BORDER() -> u32 { palette().border }
+#[allow(non_snake_case)]
+fn FG() -> u32 { palette().fg }
+#[allow(non_snake_case)]
+fn MUTED() -> u32 { palette().muted }
+#[allow(non_snake_case)]
+fn ACCENT() -> u32 { palette().accent }
+#[allow(non_snake_case)]
+fn RED() -> u32 { palette().red }
+#[allow(non_snake_case)]
+fn PLUGIN_BG() -> u32 { palette().plugin_bg }
+#[allow(non_snake_case)]
+fn PLUGIN_DIM() -> u32 { palette().plugin_dim }
 
 const RULER_H: f32 = 26.0;
 const TRACK_H: f32 = 72.0;
@@ -180,6 +288,7 @@ impl DawApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut project = storage::load_project().unwrap_or_default();
         normalize_project(&mut project);
+        set_active_theme(project.theme);
         let takes = storage::load_takes(&project);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1197,6 +1306,16 @@ impl DawApp {
         ));
     }
 
+    fn set_theme_kind(&mut self, theme: ThemeKind) {
+        if self.project.theme == theme {
+            return;
+        }
+        set_active_theme(theme);
+        self.project.theme = theme;
+        self.save();
+        self.set_status(format!("theme → {}", theme.label()));
+    }
+
     fn set_scale(&mut self, scale: ScaleKind) {
         if self.project.scale == scale {
             return;
@@ -1566,6 +1685,7 @@ impl DawApp {
             self.redo.push(cur);
             self.selected = None;
             normalize_project(&mut self.project);
+            set_active_theme(self.project.theme);
             self.push_active();
             self.save();
             self.set_status("undo");
@@ -1584,6 +1704,7 @@ impl DawApp {
             self.undo.push(cur);
             self.selected = None;
             normalize_project(&mut self.project);
+            set_active_theme(self.project.theme);
             self.push_active();
             self.save();
             self.set_status("redo");
@@ -2181,11 +2302,11 @@ fn button<L: Into<SharedString>, F: Fn(&mut DawApp, &mut Context<DawApp>) + 'sta
     action: F,
 ) -> impl IntoElement + use<L, F> {
     let fg = if !enabled {
-        BORDER
+        BORDER()
     } else if active {
-        FG
+        FG()
     } else {
-        MUTED
+        MUTED()
     };
     let mut el = div()
         .id(id)
@@ -2195,15 +2316,15 @@ fn button<L: Into<SharedString>, F: Fn(&mut DawApp, &mut Context<DawApp>) + 'sta
         .h(px(22.0))
         .px(px(6.0))
         .border_1()
-        .border_color(rgb(if active { ACCENT } else { BORDER }))
-        .bg(rgb(if active { HOVER } else { BG }))
+        .border_color(rgb(if active { ACCENT() } else { BORDER() }))
+        .bg(rgb(if active { HOVER() } else { BG() }))
         .text_color(rgb(fg))
         .text_size(px(10.0))
         .child(label.into());
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(HOVER)))
+            .hover(|s| s.bg(rgb(HOVER())))
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                 action(this, cx);
                 cx.notify();
@@ -2237,8 +2358,8 @@ fn slider(
             let x = bounds.origin.x.as_f32();
             let y = bounds.origin.y.as_f32() + 3.0;
             let w = bounds.size.width.as_f32();
-            paint_quad_solid(window, x, y, w, 8.0, ROW, 1.0, BORDER, 1.0);
-            paint_quad_solid(window, x + 1.0, y + 1.0, (w - 2.0).max(0.0) * v, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+            paint_quad_solid(window, x, y, w, 8.0, ROW(), 1.0, BORDER(), 1.0);
+            paint_quad_solid(window, x + 1.0, y + 1.0, (w - 2.0).max(0.0) * v, 6.0, ACCENT(), 1.0, ACCENT(), 0.0);
         },
     )
     .size(px(10.0))
@@ -2255,7 +2376,7 @@ fn slider(
                 .justify_between()
                 .w_full()
                 .text_size(px(9.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(MUTED()))
                 .child(label)
                 .child(format!("{:.0}", v * 100.0)),
         )
@@ -2319,18 +2440,18 @@ fn pan_slider(
             let x = bounds.origin.x.as_f32();
             let y = bounds.origin.y.as_f32() + 3.0;
             let w = bounds.size.width.as_f32();
-            paint_quad_solid(window, x, y, w, 8.0, ROW, 1.0, BORDER, 1.0);
+            paint_quad_solid(window, x, y, w, 8.0, ROW(), 1.0, BORDER(), 1.0);
             let inner_x = x + 1.0;
             let inner_w = (w - 2.0).max(0.0);
             let center = inner_x + inner_w * 0.5;
             let pos_x = inner_x + inner_w * v;
             if pos_x >= center {
-                paint_quad_solid(window, center, y + 1.0, pos_x - center, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+                paint_quad_solid(window, center, y + 1.0, pos_x - center, 6.0, ACCENT(), 1.0, ACCENT(), 0.0);
             } else {
-                paint_quad_solid(window, pos_x, y + 1.0, center - pos_x, 6.0, ACCENT, 1.0, ACCENT, 0.0);
+                paint_quad_solid(window, pos_x, y + 1.0, center - pos_x, 6.0, ACCENT(), 1.0, ACCENT(), 0.0);
             }
-            paint_quad_solid(window, center - 0.5, y, 1.0, 8.0, MUTED, 0.8, MUTED, 0.0);
-            paint_quad_solid(window, pos_x - 1.0, y - 1.0, 3.0, 10.0, FG, 1.0, FG, 0.0);
+            paint_quad_solid(window, center - 0.5, y, 1.0, 8.0, MUTED(), 0.8, MUTED(), 0.0);
+            paint_quad_solid(window, pos_x - 1.0, y - 1.0, 3.0, 10.0, FG(), 1.0, FG(), 0.0);
         },
     )
     .size(px(10.0))
@@ -2347,7 +2468,7 @@ fn pan_slider(
                 .justify_between()
                 .w_full()
                 .text_size(px(9.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(MUTED()))
                 .child("pan")
                 .child(pan_label(pan)),
         )
@@ -2379,7 +2500,7 @@ fn section_title(text: &'static str) -> impl IntoElement {
     div()
         .text_size(px(10.0))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(ACCENT()))
         .child(text)
 }
 
@@ -2398,7 +2519,7 @@ fn pill_badge(text: &'static str) -> impl IntoElement + use<> {
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(rgb(FG))
+                .text_color(rgb(FG()))
                 .child(text),
         )
         .child(
@@ -2421,14 +2542,14 @@ fn paint_chevrons(window: &mut Window, bounds: Bounds<Pixels>) {
     up.line_to(point(px(x + 5.5), px(y)));
     up.line_to(point(px(x + 10.5), px(y + 4.0)));
     if let Ok(path) = up.build() {
-        window.paint_path(path, rgb(MUTED));
+        window.paint_path(path, rgb(MUTED()));
     }
     let mut down = PathBuilder::stroke(px(1.25));
     down.move_to(point(px(x + 0.5), px(y + 10.0)));
     down.line_to(point(px(x + 5.5), px(y + 14.0)));
     down.line_to(point(px(x + 10.5), px(y + 10.0)));
     if let Ok(path) = down.build() {
-        window.paint_path(path, rgb(MUTED));
+        window.paint_path(path, rgb(MUTED()));
     }
 }
 
@@ -2449,7 +2570,7 @@ fn paint_circle(window: &mut Window, cx: f32, cy: f32, radius: f32, alpha: f32) 
     }
     b.close();
     if let Ok(path) = b.build() {
-        window.paint_path(path, rgb(MUTED).alpha(alpha));
+        window.paint_path(path, rgb(MUTED()).alpha(alpha));
     }
 }
 
@@ -2468,8 +2589,8 @@ fn paint_distortion_visual(
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
     let center = oy + h * 0.5;
-    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
-    paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
+    paint_quad_solid(window, ox, center, w, 1.0, PLUGIN_DIM(), 0.35, PLUGIN_DIM(), 0.0);
     // All four controls visibly shape the wave: Drive grows/roughens it, Tone
     // and Mix deepen the jagged harmonics, Volume scales it vertically.
     let amp = (10.0 + 14.0 * drive) * (0.50 + 0.60 * level);
@@ -2490,7 +2611,7 @@ fn paint_distortion_visual(
         }
     }
     if let Ok(path) = b.build() {
-        let color = if on { rgb(FG).alpha(0.92) } else { rgb(MUTED).alpha(0.24) };
+        let color = if on { rgb(FG()).alpha(0.92) } else { rgb(MUTED()).alpha(0.24) };
         window.paint_path(path, color);
     }
 }
@@ -2510,8 +2631,8 @@ fn paint_reverb_visual(
     let h = bounds.size.height.as_f32();
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
-    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
-    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
+    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM(), 0.35, PLUGIN_DIM(), 0.0);
     let lit = if on { 1.0 } else { 0.22 };
     let strength = 0.06 + 0.50 * mix;
     let breath = 0.55 + 0.45 * decay;
@@ -2534,8 +2655,8 @@ fn paint_vinyl_visual(window: &mut Window, bounds: Bounds<Pixels>, amount: f32, 
     let h = bounds.size.height.as_f32();
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
-    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
-    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM, 0.35, PLUGIN_DIM, 0.0);
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
+    paint_quad_solid(window, ox, cy, w, 1.0, PLUGIN_DIM(), 0.35, PLUGIN_DIM(), 0.0);
     let lit = if on { 1.0 } else { 0.25 };
     // Grooves of the record.
     for (k, radius) in [33.0f32, 29.5, 26.0, 22.5, 19.0, 15.5, 12.0, 8.5].iter().enumerate() {
@@ -2553,7 +2674,7 @@ fn paint_vinyl_visual(window: &mut Window, bounds: Bounds<Pixels>, amount: f32, 
         let rr = 10.0 + ((k * 37) % 23) as f32;
         let sx = cx + rr * a.cos();
         let sy = cy + rr * a.sin();
-        paint_quad_solid(window, sx, sy, 1.4, 1.4, if on { FG } else { MUTED }, lit * (0.25 + 0.5 * amount), FG, 0.0);
+        paint_quad_solid(window, sx, sy, 1.4, 1.4, if on { FG() } else { MUTED() }, lit * (0.25 + 0.5 * amount), FG(), 0.0);
     }
 }
 
@@ -2571,7 +2692,7 @@ fn paint_midi_roll(
     let oy = bounds.origin.y.as_f32();
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
-    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG, 1.0, PLUGIN_BG, 0.0);
+    paint_quad_solid(window, ox, oy, w, h, PLUGIN_BG(), 1.0, PLUGIN_BG(), 0.0);
     let rows = (pitch_hi - pitch_lo + 1).max(1) as f32;
     let row_h = h / rows;
     for r in 0..rows as usize {
@@ -2579,7 +2700,7 @@ fn paint_midi_roll(
         let pitch = pitch_hi - r as i32;
         let fill = if pitch % 12 == 0 { 0x232527 } else if r % 2 == 0 { 0x1a1c1d } else { 0x151718 };
         paint_quad_solid(window, ox, y, w, row_h, fill, 1.0, fill, 0.0);
-        paint_quad_solid(window, ox, y + row_h - 1.0, w, 1.0, BORDER, 0.28, BORDER, 0.0);
+        paint_quad_solid(window, ox, y + row_h - 1.0, w, 1.0, BORDER(), 0.28, BORDER(), 0.0);
     }
     let dur_max = dur.max(1);
     let secs = dur_max as f32 / SR as f32;
@@ -2592,7 +2713,7 @@ fn paint_midi_roll(
     let mut t = 0.0f32;
     while t <= secs + 1e-4 {
         let x = ox + (t / secs) * w;
-        paint_quad_solid(window, x, oy, 1.0, h, BORDER, 0.30, BORDER, 0.0);
+        paint_quad_solid(window, x, oy, 1.0, h, BORDER(), 0.30, BORDER(), 0.0);
         t += step;
     }
     let nh = (row_h - 2.0).max(2.5);
@@ -2607,10 +2728,10 @@ fn paint_midi_roll(
         let y = oy + row * row_h + (row_h - nh).max(0.0) * 0.5;
         let sel = selected == Some(idx);
         if sel {
-            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT, 1.0, FG, 2.0);
-            paint_quad_solid(window, (x1 - 3.0).max(x0), y, 3.0, nh, FG, 0.95, FG, 0.0);
+            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT(), 1.0, FG(), 2.0);
+            paint_quad_solid(window, (x1 - 3.0).max(x0), y, 3.0, nh, FG(), 0.95, FG(), 0.0);
         } else {
-            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT, 0.55, ACCENT, 1.0);
+            paint_quad_solid(window, x0, y, (x1 - x0).max(3.0), nh, ACCENT(), 0.55, ACCENT(), 1.0);
         }
     }
 }
@@ -2630,7 +2751,7 @@ fn drag_field(
         .flex_col()
         .gap(px(1.0))
         .border_l_1()
-        .border_color(rgb(PLUGIN_DIM))
+        .border_color(rgb(PLUGIN_DIM()))
         .pl(px(8.0))
         .cursor_row_resize()
         .on_mouse_down(
@@ -2661,13 +2782,13 @@ fn drag_field(
         .child(
             div()
                 .text_size(px(8.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(MUTED()))
                 .child(label),
         )
         .child(
             div()
                 .text_size(px(13.0))
-                .text_color(rgb(FG))
+                .text_color(rgb(FG()))
                 .child(value),
         )
 }
@@ -2686,9 +2807,9 @@ fn fx_toggle<F: Fn(&mut DawApp, &mut Context<DawApp>) + 'static>(
         .w(px(30.0))
         .h(px(16.0))
         .rounded(px(8.0))
-        .bg(rgb(if on { ACCENT } else { HOVER }))
+        .bg(rgb(if on { ACCENT() } else { HOVER() }))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(BORDER()))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
             action(this, cx);
@@ -2700,7 +2821,7 @@ fn fx_toggle<F: Fn(&mut DawApp, &mut Context<DawApp>) + 'static>(
                 .w(px(10.0))
                 .h(px(10.0))
                 .rounded(px(5.0))
-                .bg(rgb(if on { FG } else { MUTED })),
+                .bg(rgb(if on { FG() } else { MUTED() })),
         )
 }
 
@@ -2736,7 +2857,22 @@ impl Render for DawApp {
         let smart_pitch_list = smart_key_pitches(octave, scale_root, scale, SMART_KEYS.len());
         let smart_label_list = smart_key_labels(scale_root, scale, SMART_KEYS.len());
 
-        // ---- top row: title + transport + master + export
+        let mut theme_btns: Vec<gpui::AnyElement> = Vec::new();
+        for theme in ThemeKind::ALL {
+            theme_btns.push(
+                button(
+                    ("b", 60 + theme.index()),
+                    theme.short_label(),
+                    self.project.theme == theme,
+                    true,
+                    cx,
+                    move |app, _cx| app.set_theme_kind(theme),
+                )
+                .into_any_element(),
+            );
+        }
+
+        // ---- top row: title + transport + themes + master + export
         let mut top = div()
             .flex()
             .flex_row()
@@ -2744,14 +2880,14 @@ impl Render for DawApp {
             .gap(px(6.0))
             .h(px(42.0))
             .px(px(12.0))
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER()))
             .child(
                 div()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(ACCENT()))
                     .mr(px(8.0))
                     .child("reckoner daw"),
             )
@@ -2783,13 +2919,13 @@ impl Render for DawApp {
                 div()
                     .ml(px(8.0))
                     .text_size(px(12.0))
-                    .text_color(rgb(if recording { RED } else { FG }))
+                    .text_color(rgb(if recording { RED() } else { FG() }))
                     .child(time_txt),
             )
             .child(
                 div()
                     .text_size(px(9.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(MUTED()))
                     .ml(px(2.0))
                     .child(match state {
                         ST_PLAYING => "playing",
@@ -2797,6 +2933,15 @@ impl Render for DawApp {
                         ST_RECORDING => "recording",
                         _ => "stopped",
                     }),
+            )
+            .child(
+                div()
+                    .ml(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .children(theme_btns),
             )
             .child(div().flex_1())
             .child(
@@ -2826,9 +2971,9 @@ impl Render for DawApp {
             .gap(px(5.0))
             .h(px(34.0))
             .px(px(12.0))
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER()))
             .child(button(
                 ("b", 10),
                 "split",
@@ -2940,9 +3085,9 @@ impl Render for DawApp {
                 .flex()
                 .items_center()
                 .text_size(px(9.5))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(MUTED()))
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(BORDER()))
                 .child("tracks")
                 .into_any_element(),
         );
@@ -2963,9 +3108,9 @@ impl Render for DawApp {
                 .gap(px(3.0))
                 .px(px(10.0))
                 .py(px(6.0))
-                .bg(rgb(if active { HOVER } else { BG }))
+                .bg(rgb(if active { HOVER() } else { BG() }))
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(BORDER()))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2975,7 +3120,7 @@ impl Render for DawApp {
                     }),
                 );
             if active {
-                head = head.border_l_2().border_color(rgb(ACCENT));
+                head = head.border_l_2().border_color(rgb(ACCENT()));
             }
             head = head
                 .child(
@@ -2988,20 +3133,20 @@ impl Render for DawApp {
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if active { FG } else { MUTED }))
+                                .text_color(rgb(if active { FG() } else { MUTED() }))
                                 .child(t.name.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(9.0))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(MUTED()))
                                 .child(format!("{:.0}%", t.gain * 100.0)),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(kind_txt),
                 )
                 .child(
@@ -3020,12 +3165,12 @@ impl Render for DawApp {
                                 .h(px(18.0))
                                 .px(px(6.0))
                                 .border_1()
-                                .border_color(rgb(if armed { RED } else { BORDER }))
-                                .bg(rgb(if armed { HOVER } else { ROW }))
+                                .border_color(rgb(if armed { RED() } else { BORDER() }))
+                                .bg(rgb(if armed { HOVER() } else { ROW() }))
                                 .text_size(px(9.0))
-                                .text_color(rgb(if armed { RED } else { MUTED }))
+                                .text_color(rgb(if armed { RED() } else { MUTED() }))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER)))
+                                .hover(|s| s.bg(rgb(HOVER())))
                                 .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                     this.toggle_arm(id);
                                     cx.notify();
@@ -3041,12 +3186,12 @@ impl Render for DawApp {
                                 .h(px(18.0))
                                 .px(px(6.0))
                                 .border_1()
-                                .border_color(rgb(if t.muted { BORDER } else { BORDER }))
-                                .bg(rgb(if t.muted { HOVER } else { ROW }))
+                                .border_color(rgb(if t.muted { BORDER() } else { BORDER() }))
+                                .bg(rgb(if t.muted { HOVER() } else { ROW() }))
                                 .text_size(px(9.0))
-                                .text_color(rgb(if t.muted { FG } else { MUTED }))
+                                .text_color(rgb(if t.muted { FG() } else { MUTED() }))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER)))
+                                .hover(|s| s.bg(rgb(HOVER())))
                                 .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                     this.toggle_mute(id);
                                     cx.notify();
@@ -3063,12 +3208,12 @@ impl Render for DawApp {
                                     .h(px(18.0))
                                     .px(px(6.0))
                                     .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .bg(rgb(if self.monitor { HOVER } else { ROW }))
+                                    .border_color(rgb(BORDER()))
+                                    .bg(rgb(if self.monitor { HOVER() } else { ROW() }))
                                     .text_size(px(9.0))
-                                    .text_color(rgb(if self.monitor { FG } else { MUTED }))
+                                    .text_color(rgb(if self.monitor { FG() } else { MUTED() }))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .hover(|s| s.bg(rgb(HOVER())))
                                     .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                         this.toggle_monitor();
                                         cx.notify();
@@ -3086,12 +3231,12 @@ impl Render for DawApp {
                                 .h(px(18.0))
                                 .px(px(5.0))
                                 .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(ROW))
+                                .border_color(rgb(BORDER()))
+                                .bg(rgb(ROW()))
                                 .text_size(px(9.0))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(MUTED()))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER)))
+                                .hover(|s| s.bg(rgb(HOVER())))
                                 .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                                     this.delete_track(id);
                                     cx.notify();
@@ -3108,7 +3253,7 @@ impl Render for DawApp {
             .w(px(RAIL_W))
             .flex_none()
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER()))
             .children(rail_children);
 
         // ---- timeline canvas
@@ -3150,7 +3295,7 @@ impl Render for DawApp {
                         .left(px(x + 4.0))
                         .top(px(5.0))
                         .text_size(px(9.0))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(fmt_ruler(sec)),
                 );
             }
@@ -3178,7 +3323,7 @@ impl Render for DawApp {
                     .left(px((x0 + 6.0).max(4.0)))
                     .top(px(y + 3.0))
                     .text_size(px(9.0))
-                    .text_color(rgb(if selected == Some(c.id) { FG } else { MUTED }))
+                    .text_color(rgb(if selected == Some(c.id) { FG() } else { MUTED() }))
                     .child(suffix),
             );
         }
@@ -3225,7 +3370,7 @@ impl Render for DawApp {
             .min_w_0()
             .h(px(tl_h))
             .overflow_hidden()
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .cursor_crosshair()
             .child(canvas_el)
             .children(labels)
@@ -3302,13 +3447,13 @@ impl Render for DawApp {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(FG))
+                            .text_color(rgb(FG()))
                             .child(t.name.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(MUTED()))
                             .child(match &t.kind {
                                 TrackKind::Audio => "audio · mic".to_string(),
                                 TrackKind::Instrument(k) => format!("instrument · {}", k.label()),
@@ -3328,13 +3473,13 @@ impl Render for DawApp {
                         .h(px(19.0))
                         .px(px(4.0))
                         .border_1()
-                        .border_color(rgb(if sel { ACCENT } else { BORDER }))
-                        .bg(rgb(if sel { HOVER } else { ROW }))
+                        .border_color(rgb(if sel { ACCENT() } else { BORDER() }))
+                        .bg(rgb(if sel { HOVER() } else { ROW() }))
                         .text_size(px(8.5))
-                        .text_color(rgb(if sel { FG } else { MUTED }))
+                        .text_color(rgb(if sel { FG() } else { MUTED() }))
                         .child(k.label());
                     if can_edit {
-                        b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                        b = b.cursor_pointer().hover(|s| s.bg(rgb(HOVER()))).on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                             this.switch_instrument(tid, k);
                             cx.notify();
                         }));
@@ -3358,7 +3503,7 @@ impl Render for DawApp {
                 insp_children.push(
                     div()
                         .text_size(px(9.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(if self.audio.as_ref().map(|a| a.input_ok).unwrap_or(false) {
                             "audio · default mic/line input · 48 kHz"
                         } else {
@@ -3407,7 +3552,7 @@ impl Render for DawApp {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if eq_on { FG } else { MUTED }))
+                        .text_color(rgb(if eq_on { FG() } else { MUTED() }))
                         .child("graphic eq"),
                 )
                 .child(div().flex_1())
@@ -3422,7 +3567,7 @@ impl Render for DawApp {
                 .child(
                     div()
                         .text_size(px(8.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(if eq_on { "on" } else { "bypass" }),
                 );
             let mut band_cols: Vec<gpui::AnyElement> = Vec::new();
@@ -3480,7 +3625,7 @@ impl Render for DawApp {
                                     .rounded(px(4.0))
                                     .bg(rgb(0x0c0d0e))
                                     .border_1()
-                                    .border_color(rgb(PLUGIN_DIM))
+                                    .border_color(rgb(PLUGIN_DIM()))
                                     .child(
                                         div()
                                             .absolute()
@@ -3491,7 +3636,7 @@ impl Render for DawApp {
                                             .rounded(px(3.0))
                                             .bg(rgb(0x2c2f31))
                                             .border_1()
-                                            .border_color(rgb(if eq_on { 0x6a645d } else { PLUGIN_DIM }))
+                                            .border_color(rgb(if eq_on { 0x6a645d } else { PLUGIN_DIM() }))
                                             .child(
                                                 div()
                                                     .absolute()
@@ -3499,7 +3644,7 @@ impl Render for DawApp {
                                                     .top(px(4.0))
                                                     .w(px(8.0))
                                                     .h(px(2.0))
-                                                    .bg(rgb(if eq_on { FG } else { MUTED })),
+                                                    .bg(rgb(if eq_on { FG() } else { MUTED() })),
                                             ),
                                     ),
                             ),
@@ -3510,7 +3655,7 @@ impl Render for DawApp {
                             .flex()
                             .items_center()
                             .text_size(px(8.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(MUTED()))
                             .child(EQ_LABELS[i]),
                     );
                 band_cols.push(col.into_any_element());
@@ -3531,7 +3676,7 @@ impl Render for DawApp {
                         .items_end()
                         .pr(px(3.0))
                         .text_size(px(7.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child("+15")
                         .child("0")
                         .child("-15"),
@@ -3576,18 +3721,18 @@ impl Render for DawApp {
                             .w(px(30.0))
                             .h(px(30.0))
                             .rounded(px(15.0))
-                            .bg(rgb(FG))
+                            .bg(rgb(FG()))
                             .border_1()
-                            .border_color(rgb(if eq_on { FG } else { MUTED }))
+                            .border_color(rgb(if eq_on { FG() } else { MUTED() }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(BG))),
+                            .child(div().w(px(4.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(BG()))),
                     )
                     .child(
                         div()
                             .text_size(px(8.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(MUTED()))
                             .child(format!("level  {:+.1} dB", eq.level)),
                     ),
             );
@@ -3599,9 +3744,9 @@ impl Render for DawApp {
                     .w_full()
                     .p(px(8.0))
                     .rounded(px(10.0))
-                    .bg(rgb(PLUGIN_BG))
+                    .bg(rgb(PLUGIN_BG()))
                     .border_1()
-                    .border_color(rgb(if eq_on { BORDER } else { PLUGIN_DIM }))
+                    .border_color(rgb(if eq_on { BORDER() } else { PLUGIN_DIM() }))
                     .overflow_hidden()
                     .child(eq_header)
                     .child(eq_sliders)
@@ -3624,7 +3769,7 @@ impl Render for DawApp {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if d_on { FG } else { MUTED }))
+                        .text_color(rgb(if d_on { FG() } else { MUTED() }))
                         .child("distortion"),
                 )
                 .child(div().flex_1())
@@ -3639,7 +3784,7 @@ impl Render for DawApp {
                 .child(
                     div()
                         .text_size(px(8.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(if d_on { "on" } else { "bypass" }),
                 );
             let (d_drive, d_tone, d_mix, d_level) = (d.drive, d.tone, d.mix, d.level);
@@ -3693,7 +3838,7 @@ impl Render for DawApp {
                         .left(px(8.0))
                         .top(px(30.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(if d_on { FG } else { MUTED }))
+                        .text_color(rgb(if d_on { FG() } else { MUTED() }))
                         .child(format!("{:.1}", d.drive * 10.0)),
                 )
                 .child(
@@ -3742,9 +3887,9 @@ impl Render for DawApp {
                     .w_full()
                     .p(px(8.0))
                     .rounded(px(10.0))
-                    .bg(rgb(PLUGIN_BG))
+                    .bg(rgb(PLUGIN_BG()))
                     .border_1()
-                    .border_color(rgb(if d_on { BORDER } else { PLUGIN_DIM }))
+                    .border_color(rgb(if d_on { BORDER() } else { PLUGIN_DIM() }))
                     .overflow_hidden()
                     .child(dist_header)
                     .child(dist_area)
@@ -3767,7 +3912,7 @@ impl Render for DawApp {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if r_on { FG } else { MUTED }))
+                        .text_color(rgb(if r_on { FG() } else { MUTED() }))
                         .child("reverb"),
                 )
                 .child(div().flex_1())
@@ -3782,7 +3927,7 @@ impl Render for DawApp {
                 .child(
                     div()
                         .text_size(px(8.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(if r_on { "on" } else { "bypass" }),
                 );
             let (rv_mix, rv_decay, rv_damping) = (rv.mix, rv.decay, rv.damping);
@@ -3836,7 +3981,7 @@ impl Render for DawApp {
                         .left(px(8.0))
                         .top(px(32.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(if r_on { FG } else { MUTED }))
+                        .text_color(rgb(if r_on { FG() } else { MUTED() }))
                         .child(format!("{:.1} %", rv.mix * 100.0)),
                 )
                 .child(
@@ -3875,9 +4020,9 @@ impl Render for DawApp {
                     .w_full()
                     .p(px(8.0))
                     .rounded(px(10.0))
-                    .bg(rgb(PLUGIN_BG))
+                    .bg(rgb(PLUGIN_BG()))
                     .border_1()
-                    .border_color(rgb(if r_on { BORDER } else { PLUGIN_DIM }))
+                    .border_color(rgb(if r_on { BORDER() } else { PLUGIN_DIM() }))
                     .overflow_hidden()
                     .child(rev_header)
                     .child(rev_area)
@@ -3900,7 +4045,7 @@ impl Render for DawApp {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if v_on { FG } else { MUTED }))
+                        .text_color(rgb(if v_on { FG() } else { MUTED() }))
                         .child("vinyl"),
                 )
                 .child(div().flex_1())
@@ -3915,7 +4060,7 @@ impl Render for DawApp {
                 .child(
                     div()
                         .text_size(px(8.5))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(MUTED()))
                         .child(if v_on { "on" } else { "bypass" }),
                 );
             let (vn_amount, vn_hiss, vn_tone) = (vn.amount, vn.hiss, vn.tone);
@@ -3967,7 +4112,7 @@ impl Render for DawApp {
                         .left(px(8.0))
                         .top(px(32.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(if v_on { FG } else { MUTED }))
+                        .text_color(rgb(if v_on { FG() } else { MUTED() }))
                         .child(format!("{:.0} %", vn.amount * 100.0)),
                 )
                 .child(
@@ -4006,9 +4151,9 @@ impl Render for DawApp {
                     .w_full()
                     .p(px(8.0))
                     .rounded(px(10.0))
-                    .bg(rgb(PLUGIN_BG))
+                    .bg(rgb(PLUGIN_BG()))
                     .border_1()
-                    .border_color(rgb(if v_on { BORDER } else { PLUGIN_DIM }))
+                    .border_color(rgb(if v_on { BORDER() } else { PLUGIN_DIM() }))
                     .overflow_hidden()
                     .child(vinyl_header)
                     .child(vinyl_area)
@@ -4016,7 +4161,7 @@ impl Render for DawApp {
             );
         } else {
             insp_children.push(div().flex().items_center().child(section_title("track")));
-            insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED)).child("no track selected"));
+            insp_children.push(div().text_size(px(10.0)).text_color(rgb(MUTED())).child("no track selected"));
         }
         let inspector = div()
             .id("inspector")
@@ -4024,9 +4169,9 @@ impl Render for DawApp {
             .flex_none()
             .h_full()
             .p(px(10.0))
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .border_l_1()
-            .border_color(rgb(ACCENT))
+            .border_color(rgb(ACCENT()))
             .overflow_y_scroll()
             .child(
                 div()
@@ -4045,7 +4190,7 @@ impl Render for DawApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .child(rail)
             .child(timeline)
             .child(inspector);
@@ -4125,8 +4270,8 @@ impl Render for DawApp {
                 .w(px(width))
                 .h(px(KEY_H))
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(if is_held { ACCENT } else { FG }))
+                .border_color(rgb(BORDER()))
+                .bg(rgb(if is_held { ACCENT() } else { FG() }))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -4136,14 +4281,14 @@ impl Render for DawApp {
                     div()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if is_held { BG } else if is_smart { ROW } else { BG }))
+                        .text_color(rgb(if is_held { BG() } else if is_smart { ROW() } else { BG() }))
                         .child(hint),
                 )
                 .child(
                     div()
                         .text_size(px(if is_smart { 12.5 } else { 9.0 }))
                         .font_weight(if is_smart { FontWeight::BOLD } else { FontWeight::NORMAL })
-                        .text_color(rgb(if is_held { BG } else if is_smart { ROW } else { MUTED }))
+                        .text_color(rgb(if is_held { BG() } else if is_smart { ROW() } else { MUTED() }))
                         .child(note_label),
                 );
             if key_enabled {
@@ -4181,17 +4326,17 @@ impl Render for DawApp {
                 .w(px(width))
                 .h(px(58.0))
                 .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(if is_held { ACCENT } else { ROW }))
+                .border_color(rgb(BORDER()))
+                .bg(rgb(if is_held { ACCENT() } else { ROW() }))
                 .text_size(px(8.0))
-                .text_color(rgb(if is_held { FG } else { MUTED }))
+                .text_color(rgb(if is_held { FG() } else { MUTED() }))
                 .flex()
                 .items_end()
                 .justify_center()
                 .pb(px(4.0))
                 .child(label);
             if key_enabled {
-                key = key.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_mouse_down(
+                key = key.cursor_pointer().hover(|s| s.bg(rgb(HOVER()))).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
                         this.note_on(midi);
@@ -4232,9 +4377,9 @@ impl Render for DawApp {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER()))
             .overflow_hidden()
             .child(
                 div()
@@ -4264,14 +4409,14 @@ impl Render for DawApp {
                         div()
                             .ml(px(4.0))
                             .text_size(px(9.5))
-                            .text_color(rgb(if kb_enabled { FG } else { MUTED }))
+                            .text_color(rgb(if kb_enabled { FG() } else { MUTED() }))
                             .child(instrument_txt),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(MUTED()))
                             .child("key"),
                     )
                     .child(button(("b", 44), "key -", false, true, cx, |app, _cx| {
@@ -4284,7 +4429,7 @@ impl Render for DawApp {
                             .w(px(24.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(FG))
+                            .text_color(rgb(FG()))
                             .child(ROOT_NAMES[scale_root as usize]),
                     )
                     .child(button(("b", 45), "key +", false, true, cx, |app, _cx| {
@@ -4324,7 +4469,7 @@ impl Render for DawApp {
                     .child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(MUTED()))
                             .child(octave_from(octave)),
                     ),
             )
@@ -4345,11 +4490,11 @@ impl Render for DawApp {
             .flex()
             .items_center()
             .justify_between()
-            .bg(rgb(ROW))
+            .bg(rgb(ROW()))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER()))
             .text_size(px(9.5))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(MUTED()))
             .child(if self.status.is_empty() {
                 "keyboard + mouse ready".to_string()
             } else {
@@ -4392,14 +4537,14 @@ impl Render for DawApp {
                         .gap(px(10.0))
                         .p(px(14.0))
                         .rounded(px(10.0))
-                        .bg(rgb(PLUGIN_BG))
+                        .bg(rgb(PLUGIN_BG()))
                         .border_1()
-                        .border_color(rgb(ACCENT))
+                        .border_color(rgb(ACCENT()))
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(ACCENT()))
                                 .child("rename track"),
                         )
                         .child(
@@ -4410,21 +4555,21 @@ impl Render for DawApp {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .bg(rgb(ROW))
+                                .bg(rgb(ROW()))
                                 .border_1()
-                                .border_color(rgb(BORDER))
+                                .border_color(rgb(BORDER()))
                                 .child(
                                     div()
                                         .text_size(px(13.0))
-                                        .text_color(rgb(FG))
+                                        .text_color(rgb(FG()))
                                         .child(text),
                                 )
-                                .child(div().w(px(7.0)).h(px(15.0)).bg(rgb(FG))),
+                                .child(div().w(px(7.0)).h(px(15.0)).bg(rgb(FG()))),
                         )
                         .child(
                             div()
                                 .text_size(px(9.0))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(MUTED()))
                                 .child("type to edit · enter saves · esc cancels · shortcuts pause while renaming"),
                         )
                         .child(
@@ -4476,20 +4621,20 @@ impl Render for DawApp {
                         .gap(px(11.0))
                         .p(px(14.0))
                         .rounded(px(10.0))
-                        .bg(rgb(PLUGIN_BG))
+                        .bg(rgb(PLUGIN_BG()))
                         .border_1()
-                        .border_color(rgb(if is_error { RED } else { ACCENT }))
+                        .border_color(rgb(if is_error { RED() } else { ACCENT() }))
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if is_error { RED } else { ACCENT }))
+                                .text_color(rgb(if is_error { RED() } else { ACCENT() }))
                                 .child(title),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(FG))
+                                .text_color(rgb(FG()))
                                 .child(detail),
                         )
                         .child(
@@ -4557,7 +4702,7 @@ impl Render for DawApp {
                                     .justify_end()
                                     .pr(px(5.0))
                                     .text_size(px(label_size))
-                                    .text_color(rgb(if p % 12 == 0 { FG } else { MUTED }))
+                                    .text_color(rgb(if p % 12 == 0 { FG() } else { MUTED() }))
                                     .child(note_name(p as u8))
                                     .into_any_element(),
                             );
@@ -4625,9 +4770,9 @@ impl Render for DawApp {
                             .gap(px(6.0))
                             .p(px(14.0))
                             .rounded(px(10.0))
-                            .bg(rgb(PLUGIN_BG))
+                            .bg(rgb(PLUGIN_BG()))
                             .border_1()
-                            .border_color(rgb(ACCENT))
+                            .border_color(rgb(ACCENT()))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -4641,7 +4786,7 @@ impl Render for DawApp {
                                     .child(
                                         div()
                                             .text_size(px(9.5))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(MUTED()))
                                             .child(format!("{} · {} notes", track_name, notes.len())),
                                     )
                                     .child(button(("midi_close", 0), "close", false, true, cx, |app, _cx| {
@@ -4672,7 +4817,7 @@ impl Render for DawApp {
                                     .items_center()
                                     .overflow_hidden()
                                     .text_size(px(9.0))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(MUTED()))
                                     .child("drag note = move (time + pitch) · drag right edge = resize · click empty grid = add · del/backspace = delete selected · esc = close"),
                             );
                         Some(
@@ -4734,9 +4879,9 @@ impl Render for DawApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
+            .bg(rgb(BG()))
             .font_family(FONT)
-            .text_color(rgb(FG))
+            .text_color(rgb(FG()))
             .child(top)
             .child(edit_row)
             .child(workspace)
@@ -4807,17 +4952,17 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
     let fx = |frame: u64| -> f32 { ((frame as f64 / SR as f64) - view) as f32 * zoom };
     let f_from_x = |x: f32| -> u64 { ((view + x as f64 / zoom as f64).max(0.0) * SR as f64).round() as u64 };
 
-    paint_quad_solid(window, ox, oy, w, h, BG, 1.0, BG, 0.0);
+    paint_quad_solid(window, ox, oy, w, h, BG(), 1.0, BG(), 0.0);
 
     // lanes
     for (i, t) in snap.project.tracks.iter().enumerate() {
         let y = oy + RULER_H + i as f32 * TRACK_H;
-        paint_quad_solid(window, ox, y, w, TRACK_H, ROW, 1.0, ROW, 0.0);
-        paint_quad_solid(window, ox, y + TRACK_H - 1.0, w, 1.0, BORDER, 0.55, BORDER, 0.0);
+        paint_quad_solid(window, ox, y, w, TRACK_H, ROW(), 1.0, ROW(), 0.0);
+        paint_quad_solid(window, ox, y + TRACK_H - 1.0, w, 1.0, BORDER(), 0.55, BORDER(), 0.0);
     }
     // ruler
-    paint_quad_solid(window, ox, oy, w, RULER_H, BG, 1.0, BG, 0.0);
-    paint_quad_solid(window, ox, oy + RULER_H - 1.0, w, 1.0, BORDER, 1.0, BORDER, 0.0);
+    paint_quad_solid(window, ox, oy, w, RULER_H, BG(), 1.0, BG(), 0.0);
+    paint_quad_solid(window, ox, oy + RULER_H - 1.0, w, 1.0, BORDER(), 1.0, BORDER(), 0.0);
 
     // vertical grid + ruler ticks
     let step = tick_step(zoom);
@@ -4826,8 +4971,8 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
     while sec <= view + w as f64 / zoom as f64 + step {
         let x = ox + ((sec - view) * zoom as f64) as f32;
         if x >= ox && x <= ox + w {
-            paint_quad_solid(window, x, oy, 1.0, h, BORDER, 0.25, BORDER, 0.0);
-            paint_quad_solid(window, x, oy + RULER_H - 7.0, 1.0, 7.0, MUTED, 0.7, BORDER, 0.0);
+            paint_quad_solid(window, x, oy, 1.0, h, BORDER(), 0.25, BORDER(), 0.0);
+            paint_quad_solid(window, x, oy + RULER_H - 7.0, 1.0, 7.0, MUTED(), 0.7, BORDER(), 0.0);
         }
         sec += step;
     }
@@ -4843,8 +4988,8 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
         let y = oy + RULER_H + lane as f32 * TRACK_H + 7.0;
         let ch = TRACK_H - 14.0;
         let sel = snap.selected == Some(c.id);
-        let bg = if sel { HOVER } else { ROW };
-        paint_quad_solid(window, x0, y, (x1 - x0).max(2.0), ch, bg, 1.0, if sel { ACCENT } else { BORDER }, if sel { 2.0 } else { 1.0 });
+        let bg = if sel { HOVER() } else { ROW() };
+        paint_quad_solid(window, x0, y, (x1 - x0).max(2.0), ch, bg, 1.0, if sel { ACCENT() } else { BORDER() }, if sel { 2.0 } else { 1.0 });
         let pad = 3.0;
         match &c.kind {
             ClipKind::Audio { take, src_start, reversed } => {
@@ -4866,7 +5011,7 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
                             let bucket = (src as usize) / PEAK_BUCKET;
                             let amp = peaks.get(bucket).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                             let a = (amp.sqrt() * half).max(0.5);
-                            paint_quad_solid(window, px_x, center - a, 1.5, a * 2.0, if sel { FG } else { MUTED }, if sel { 0.8 } else { 0.55 }, BORDER, 0.0);
+                            paint_quad_solid(window, px_x, center - a, 1.5, a * 2.0, if sel { FG() } else { MUTED() }, if sel { 0.8 } else { 0.55 }, BORDER(), 0.0);
                         }
                         px_x += step_px;
                     }
@@ -4883,13 +5028,13 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
                     }
                     let row = ((n.pitch % 12) as f32 / 12.0).clamp(0.0, 1.0);
                     let ny = inner_y + (1.0 - row) * (avail - 3.0).max(0.0);
-                    paint_quad_solid(window, nx0.max(x0 + 2.0), ny, (nx1 - nx0).max(1.5), 3.0, if sel { FG } else { ACCENT }, 0.95, ACCENT, 0.0);
+                    paint_quad_solid(window, nx0.max(x0 + 2.0), ny, (nx1 - nx0).max(1.5), 3.0, if sel { FG() } else { ACCENT() }, 0.95, ACCENT(), 0.0);
                 }
             }
         }
         if c.is_reversed() {
             // small rev marker at the top right inside the clip
-            paint_quad_solid(window, (x1 - 26.0).max(x0 + 2.0), y + 2.0, 24.0, 2.0, FG, 0.7, FG, 0.0);
+            paint_quad_solid(window, (x1 - 26.0).max(x0 + 2.0), y + 2.0, 24.0, 2.0, FG(), 0.7, FG(), 0.0);
         }
     }
 
@@ -4901,15 +5046,15 @@ fn paint_timeline(window: &mut Window, bounds: Bounds<Pixels>, snap: &TimelineSn
             let x1 = ox + fx(c.end());
             let y = oy + RULER_H + lane as f32 * TRACK_H + 7.0;
             let ch = TRACK_H - 14.0;
-            paint_quad_solid(window, x0, y, 3.0, ch, ACCENT, 0.95, ACCENT, 0.0);
-            paint_quad_solid(window, x1 - 3.0, y, 3.0, ch, ACCENT, 0.95, ACCENT, 0.0);
+            paint_quad_solid(window, x0, y, 3.0, ch, ACCENT(), 0.95, ACCENT(), 0.0);
+            paint_quad_solid(window, x1 - 3.0, y, 3.0, ch, ACCENT(), 0.95, ACCENT(), 0.0);
         }
     }
 
     // playhead
     let phx = ox + fx(snap.playhead);
     if phx >= ox && phx <= ox + w {
-        let color = if snap.state == ST_RECORDING { RED } else { FG };
+        let color = if snap.state == ST_RECORDING { RED() } else { FG() };
         paint_quad_solid(window, phx, oy, 1.0, h, color, 0.95, color, 0.0);
         paint_quad_solid(window, phx - 3.0, oy, 7.0, 4.0, color, 1.0, color, 0.0);
     }

@@ -108,6 +108,10 @@ backend, falls back to ALSA).
   unavailable, it falls back to writing a timestamped WAV in `~/Music/` and shows
   that path. Exporting no longer requires stopping the transport; an empty project
   gets a clear `nothing to export` notice.
+- **Themes:** pick **gruvbox** (default), **mono** (gruvbox monochrome),
+  **catppuccin** (mocha), **everforest** (dark) or **nord** from the buttons in the
+  top bar. The palette recolors the whole interface, timeline, keyboard, plugin
+  cards and modals; the choice persists with the project and restores on launch.
 - **Autosave:** one project under `${XDG_DATA_HOME:-~/.local/share}/reckoner-daw/`;
   restored on next launch.
 
@@ -158,11 +162,13 @@ ignored; press again rather than holding. Arrow seeking is disabled while playin
 - `src/audio.rs` — cpal output/input, playback plans, live preview, recording engine.
 - `src/export.rs` — offline mixdown + WAV writer.
 - `src/storage.rs` — atomic JSON/raw-f32 autosave.
-- `src/ui.rs` — GPUI view, custom-painted timeline/sliders, Reckoner Gruvbox styling.
-- Palette and chrome mirror `quickshell/Gruvbox.qml` and `SidePanelWindow.qml`.
+- `src/ui.rs` — GPUI view, custom-painted timeline/sliders, theme palettes and
+  Reckoner Gruvbox default styling.
+- The default palette and chrome mirror `quickshell/Gruvbox.qml` and
+  `SidePanelWindow.qml`; the other four themes reuse the same palette slots.
 
 ## Verify
 
 ```sh
-cd ~/Projects/daw && cargo test --release    # 22 headless tests: edits, smart-key scales/spelling, auto-scroll follow, graphic EQ DSP, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
+cd ~/Projects/daw && cargo test --release    # 23 headless tests: edits, smart-key scales/spelling, theme persistence, auto-scroll follow, graphic EQ DSP, vinyl crackle DSP, audio import decoding/resampling, track duplicate/pan, explicit-path WAV export, engine, storage
 ```
